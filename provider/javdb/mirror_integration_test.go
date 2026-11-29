@@ -156,3 +156,116 @@ func TestJavDBMirrorHitSkipsOriginAndCookieCloud(t *testing.T) {
 	assert.Zero(t, cookieCloudRequests.Load())
 	assert.GreaterOrEqual(t, mirrorRequests.Load(), int32(2), "search and direct detail should use mirror")
 }
+
+func TestJavDBMirrorFallbackOnEmptyMirrorSearch(t *testing.T) {
+	var mirrorRequests atomic.Int32
+	mirrorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mirrorRequests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v2/search" {
+			_, _ = w.Write([]byte(`{"success":1,"data":{"movies":[]}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(mirrorServer.Close)
+
+	var originQueries []string
+	originServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originQueries = append(originQueries, r.URL.Query().Get("q"))
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!DOCTYPE html><html><body>
+		<div class="movie-list"><div class="item">
+			<a class="box" href="/v/nMZPM" title="Huge Tits Squirt During Anal">
+				<div class="cover"><img src="https://images.example/nMZPM.jpg"></div>
+				<div class="video-title"><strong>BigTitsRoundAsses.18.11.08</strong></div>
+				<div class="meta">2018-11-08</div>
+			</a>
+		</div></div>
+		</body></html>`)
+	}))
+	t.Cleanup(originServer.Close)
+
+	config := envconfig.NewConfig()
+	config.Set("mirror_base_url", mirrorServer.URL+"/api")
+	config.Set("mirror_mode", mirrorModeFallback)
+	config.Set("mirror_timeout", "1s")
+	jdb := New()
+	require.NoError(t, jdb.SetConfig(config))
+	jdb.SetWesternSearchInterval(0)
+	jdb.searchURL = originServer.URL + "/search?f=all&q=%s"
+
+	results, err := jdb.SearchMovie("BigTitsRoundAsses.18.11.08")
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "nMZPM", results[0].ID)
+	assert.Equal(t, "BigTitsRoundAsses.18.11.08", results[0].Number)
+	assert.Equal(t, int32(1), mirrorRequests.Load())
+	assert.Equal(t, []string{"BigTitsRoundAsses.18.11.08"}, originQueries, "exact western hit on origin should not issue alternate query")
+}
+
+func TestJavDBMirrorFallbackWesternYearAlternateSearch(t *testing.T) {
+	mirrorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v2/search" {
+			_, _ = w.Write([]byte(`{"success":1,"data":{"movies":[]}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(mirrorServer.Close)
+
+	var originQueries []string
+	originServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		originQueries = append(originQueries, q)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch q {
+		case "Deeper.26.08.27":
+			_, _ = fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<div class="movie-list"><div class="item">
+				<a class="box" href="/v/n5gB9" title="Wrong Year Scene">
+					<div class="cover"><img src="https://images.example/n5gB9.jpg"></div>
+					<div class="video-title"><strong>deeper.20.08.27</strong></div>
+					<div class="meta">2020-08-27</div>
+				</a>
+			</div></div>
+			</body></html>`)
+		case "Deeper.2026.08.27":
+			_, _ = fmt.Fprint(w, `<!DOCTYPE html><html><body>
+			<div class="movie-list"><div class="item">
+				<a class="box" href="/v/WwzOqg" title="More Games">
+					<div class="cover"><img src="https://images.example/WwzOqg.jpg"></div>
+					<div class="video-title"><strong>Deeper.2026.08.27</strong></div>
+					<div class="meta">2026-08-27</div>
+				</a>
+			</div><div class="item">
+				<a class="box" href="/v/KkpvJ6" title="Earlier Episode">
+					<div class="cover"><img src="https://images.example/KkpvJ6.jpg"></div>
+					<div class="video-title"><strong>Deeper.2026.08.20</strong></div>
+					<div class="meta">2026-08-20</div>
+				</a>
+			</div></div>
+			</body></html>`)
+		default:
+			_, _ = fmt.Fprint(w, `<!DOCTYPE html><html><body></body></html>`)
+		}
+	}))
+	t.Cleanup(originServer.Close)
+
+	config := envconfig.NewConfig()
+	config.Set("mirror_base_url", mirrorServer.URL+"/api")
+	config.Set("mirror_mode", mirrorModeFallback)
+	config.Set("mirror_timeout", "1s")
+	jdb := New()
+	require.NoError(t, jdb.SetConfig(config))
+	jdb.SetWesternSearchInterval(0)
+	jdb.searchURL = originServer.URL + "/search?f=all&q=%s"
+
+	results, err := jdb.SearchMovie("Deeper.26.08.27")
+	require.NoError(t, err)
+	require.Len(t, results, 3)
+	assert.Equal(t, "WwzOqg", results[0].ID)
+	assert.Equal(t, "Deeper.2026.08.27", results[0].Number)
+	assert.Equal(t, []string{"Deeper.26.08.27", "Deeper.2026.08.27"}, originQueries)
+}

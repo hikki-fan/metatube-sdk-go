@@ -192,6 +192,7 @@ func TestWesternSearchLimiter_Scope(t *testing.T) {
 		"Tushy.22.03.14",
 		"Sweet-Sinner.24.01.15",
 		"21Sextury.20.05.10",
+		"Deeper.2026.08.27",
 	}
 
 	for _, tc := range westernCases {

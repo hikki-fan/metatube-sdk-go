@@ -523,3 +523,36 @@ func TestMirrorClientUsesEncodedSearchParameters(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, results)
 }
+
+func TestMirrorClientSearchMatchesWesternYearAlternate(t *testing.T) {
+	const matchedID = "WwzOqg"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/search":
+			mirrorTestWriteJSON(w, map[string]any{
+				"success": 1,
+				"data": map[string]any{"movies": []map[string]any{
+					mirrorTestMovie("n5gB9", "deeper.20.08.27", 2),
+					mirrorTestMovie(matchedID, "Deeper.2026.08.27", 2),
+				}},
+			})
+		case "/v4/movies/" + matchedID:
+			mirrorTestWriteJSON(w, map[string]any{
+				"success": 1,
+				"data":    map[string]any{"movie": mirrorTestMovie(matchedID, "Deeper.2026.08.27", 2)},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := newMirrorClient(server.URL, "", time.Second)
+	require.NoError(t, err)
+
+	results, err := client.SearchMovie("Deeper.26.08.27")
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, matchedID, results[0].ID)
+	assert.Equal(t, "Deeper.2026.08.27", results[0].Number)
+	assert.False(t, mirrorNumbersMatch(2, "deeper.20.08.27", "DEEPER.26.08.27"))
+}

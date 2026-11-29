@@ -443,7 +443,7 @@ func (c *mirrorClient) SearchMovie(keyword string) ([]*model.MovieSearchResult, 
 		seenIDs := make(map[string]struct{}, len(movies))
 		for _, movie := range movies {
 			id := strings.TrimSpace(movie.ID)
-			if !mirrorIDPattern.MatchString(id) || strings.Contains(id, "..") || normalizeMirrorNumber(movie.Number) != target {
+			if !mirrorIDPattern.MatchString(id) || strings.Contains(id, "..") || !mirrorNumbersMatch(family, movie.Number, target) {
 				continue
 			}
 			if _, duplicate := seenIDs[id]; duplicate {
@@ -468,7 +468,7 @@ func (c *mirrorClient) SearchMovie(keyword string) ([]*model.MovieSearchResult, 
 				}
 				return mirrorCacheEntry{}, detailErr
 			}
-			if normalizeMirrorNumber(detail.info.Number) != target || !mirrorTypeAllowed(family, detail.typeID) {
+			if !mirrorNumbersMatch(family, detail.info.Number, target) || !mirrorTypeAllowed(family, detail.typeID) {
 				continue
 			}
 			results = append(results, detail.info.ToSearchResult())
@@ -870,4 +870,11 @@ func mirrorTypeAllowed(family, movieType int) bool {
 		return movieType == 0 || movieType == 1
 	}
 	return movieType == family
+}
+
+func mirrorNumbersMatch(family int, candidate, target string) bool {
+	if normalizeMirrorNumber(candidate) == target {
+		return true
+	}
+	return family == 2 && number.WesternEquivalent(candidate, target)
 }

@@ -25,6 +25,9 @@ func (e *Engine) searchMovieFromDB(keyword string, provider mt.MovieProvider, al
 		// query both of them for best match. Also, case should not matter.
 		Where("number = ? COLLATE NOCASE", keyword).
 		Or("id = ? COLLATE NOCASE", keyword)
+	if alt, ok := number.WesternYearAlternate(keyword); ok {
+		tx = tx.Or("number = ? COLLATE NOCASE", alt)
+	}
 	if all {
 		err = tx.Find(&infos).Error
 	} else {
@@ -173,7 +176,11 @@ func (e *Engine) SearchMovieAll(keyword string, fallback bool) (results []*model
 				e.logger.Printf("ignore provider %s as not found", result.Provider)
 				continue
 			}
-			priority := comparer.Compare(keyword, result.Number) *
+			score := comparer.Compare(keyword, result.Number)
+			if number.WesternEquivalent(keyword, result.Number) {
+				score = 1
+			}
+			priority := score *
 				e.MustGetMovieProviderByName(result.Provider).Priority()
 			ps.Append(result, priority)
 		}

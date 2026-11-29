@@ -7,18 +7,69 @@ import (
 )
 
 var (
-	westernSceneRe = regexp.MustCompile(`(?i)\b([a-z\d]*[a-z][a-z\d]*(?:[-_][a-z\d]+)*\.\d{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12]\d|3[01])(?:[-_](?:c|uc))?)\b`)
+	westernSceneRe = regexp.MustCompile(`(?i)\b([a-z\d]*[a-z][a-z\d]*(?:[-_][a-z\d]+)*\.(?:(?:19|20)\d{2}|\d{2})\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12]\d|3[01])(?:[-_](?:c|uc))?)\b`)
 	westernExtRe   = regexp.MustCompile(`(?i)^\.\d{2}(?:[-_](?:c|uc))?$`)
-	westernExactRe = regexp.MustCompile(`(?i)^[a-z\d]*[a-z][a-z\d]*(?:[-_][a-z\d]+)*\.\d{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12]\d|3[01])(?:[-_](?:c|uc))?$`)
+	westernExactRe = regexp.MustCompile(`(?i)^([a-z\d]*[a-z][a-z\d]*(?:[-_][a-z\d]+)*)\.((?:19|20)\d{2}|\d{2})\.(0[1-9]|1[0-2])\.(0[1-9]|[12]\d|3[01])(?:[-_](?:c|uc))?$`)
 )
 
 func isWesternExt(s, ext string) bool {
 	return westernExtRe.MatchString(ext) && westernSceneRe.MatchString(s)
 }
 
-// IsWestern returns true if the number belongs to a Western adult scene (Studio.YY.MM.DD).
+func expandWesternYear(year string) string {
+	if len(year) != 2 {
+		return year
+	}
+	if year >= "70" {
+		return "19" + year
+	}
+	return "20" + year
+}
+
+func parseWesternParts(s string) (studio, year, month, day string, ok bool) {
+	ss := westernExactRe.FindStringSubmatch(strings.TrimSpace(s))
+	if len(ss) != 5 {
+		return "", "", "", "", false
+	}
+	return ss[1], ss[2], ss[3], ss[4], true
+}
+
+// IsWestern returns true if the number belongs to a Western adult scene (Studio.YY.MM.DD or Studio.YYYY.MM.DD).
 func IsWestern(s string) bool {
-	return westernExactRe.MatchString(strings.TrimSpace(s))
+	_, _, _, _, ok := parseWesternParts(s)
+	return ok
+}
+
+// WesternYearAlternate converts between 2-digit and 4-digit year formats for Western scene numbers.
+func WesternYearAlternate(s string) (string, bool) {
+	studio, year, month, day, ok := parseWesternParts(s)
+	if !ok {
+		return "", false
+	}
+	var altYear string
+	switch len(year) {
+	case 2:
+		altYear = expandWesternYear(year)
+	case 4:
+		altYear = year[2:]
+	default:
+		return "", false
+	}
+	return studio + "." + altYear + "." + month + "." + day, true
+}
+
+// WesternEquivalent returns true if two Western scene numbers represent the same release
+// regardless of case, -C/-UC subtitle suffixes, or 2-digit vs 4-digit year formatting.
+func WesternEquivalent(a, b string) bool {
+	studioA, yearA, monthA, dayA, okA := parseWesternParts(a)
+	studioB, yearB, monthB, dayB, okB := parseWesternParts(b)
+	if !okA || !okB {
+		return false
+	}
+	return strings.EqualFold(studioA, studioB) &&
+		expandWesternYear(yearA) == expandWesternYear(yearB) &&
+		monthA == monthB &&
+		dayA == dayB
 }
 
 func Trim(s string) string {

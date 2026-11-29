@@ -211,6 +211,11 @@ func TestTrim(t *testing.T) {
 		{"Sweet-Sinner.24.01.15", "Sweet-Sinner.24.01.15"},
 		{"[Group] BrazzersExxtras.24.01.15-C.mp4", "BrazzersExxtras.24.01.15"},
 		{"BrazzersExxtras.24.01.15.Gianna.Dior.1080p.mp4", "BrazzersExxtras.24.01.15"},
+		{"Deeper.2026.08.27", "Deeper.2026.08.27"},
+		{"Deeper.2026.08.27-C", "Deeper.2026.08.27"},
+		{"Deeper.2026.08.27-UC.mp4", "Deeper.2026.08.27"},
+		{"[Group] Deeper.2026.08.27.1080p.mkv", "Deeper.2026.08.27"},
+		{"Studio.1999.12.31", "Studio.1999.12.31"},
 		{"GANA-1928", "GANA-1928"},
 		{"GANA-1928.mp4", "GANA-1928"},
 		{"MGMJ-070", "MGMJ-070"},
@@ -231,10 +236,16 @@ func TestIsWestern(t *testing.T) {
 		{"BrazzersExxtras.24.01.15_c", true},
 		{"BrazzersExxtras.24.01.15_uc", true},
 		{"brazzersexxtras.24.01.15", true},
+		{"Deeper.2026.08.27", true},
+		{"Deeper.2026.08.27-C", true},
+		{"Studio.1999.12.31", true},
 		{"Twistys.23.11.05", true},
 		{"Tushy.22.03.14", true},
 		{"Sweet-Sinner.24.01.15", true},
 		{"21Sextury.20.05.10", true},
+		{"Studio.1899.01.02", false},
+		{"Studio.2100.01.02", false},
+		{"Studio.2026.13.01", false},
 		{"GANA-1928", false},
 		{"MGMJ-070", false},
 		{"FC2-123456", false},
@@ -250,6 +261,33 @@ func TestIsWestern(t *testing.T) {
 	} {
 		assert.Equal(t, unit.want, IsWestern(unit.orig), unit.orig)
 	}
+}
+
+func TestWesternYearAlternateAndEquivalent(t *testing.T) {
+	for _, unit := range []struct {
+		orig   string
+		alt    string
+		wantOK bool
+	}{
+		{"Deeper.26.08.27", "Deeper.2026.08.27", true},
+		{"Deeper.2026.08.27", "Deeper.26.08.27", true},
+		{"Studio.99.12.31", "Studio.1999.12.31", true},
+		{"Studio.1999.12.31", "Studio.99.12.31", true},
+		{"Deeper.26.08.27-C", "Deeper.2026.08.27", true},
+		{"ABP-123", "", false},
+		{"Studio.2026.13.01", "", false},
+	} {
+		alt, ok := WesternYearAlternate(unit.orig)
+		assert.Equal(t, unit.wantOK, ok, unit.orig)
+		assert.Equal(t, unit.alt, alt, unit.orig)
+	}
+
+	assert.True(t, WesternEquivalent("Deeper.26.08.27", "Deeper.2026.08.27"))
+	assert.True(t, WesternEquivalent("Deeper.2026.08.27", "deeper.26.08.27-C"))
+	assert.True(t, WesternEquivalent("Studio.99.12.31", "Studio.1999.12.31"))
+	assert.False(t, WesternEquivalent("Deeper.26.08.27", "deeper.20.08.27"))
+	assert.False(t, WesternEquivalent("Deeper.26.08.27", "Deeper.26.08.28"))
+	assert.False(t, WesternEquivalent("ABP-123", "ABP-123"))
 }
 
 func TestIsUncensored(t *testing.T) {

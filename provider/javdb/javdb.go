@@ -1093,25 +1093,7 @@ func (jdb *JavDB) searchMovie(keyword string) ([]*model.MovieSearchResult, int, 
 	return results, statusCode, nil
 }
 
-func (jdb *JavDB) SearchMovie(keyword string) ([]*model.MovieSearchResult, error) {
-	if jdb.shouldUseMirror(jdb.searchURL) {
-		mirror, mirrorErr := jdb.getMirrorClient()
-		if mirrorErr == nil && mirror != nil {
-			results, lookupErr := mirror.SearchMovie(keyword)
-			if lookupErr == nil {
-				log.Printf("JavDB mirror search hit")
-				return results, nil
-			}
-			mirrorErr = lookupErr
-		}
-		if jdb.isMirrorOnly(jdb.searchURL) {
-			if mirrorErr != nil {
-				return nil, fmt.Errorf("JavDB mirror search failed: %w", mirrorErr)
-			}
-			return nil, nil
-		}
-		log.Printf("JavDB mirror search missed; using origin")
-	}
+func (jdb *JavDB) searchMovieOrigin(keyword string) ([]*model.MovieSearchResult, error) {
 	if err := jdb.ensureCookieCloudCookies(); err != nil {
 		return nil, err
 	}
@@ -1137,6 +1119,93 @@ func (jdb *JavDB) SearchMovie(keyword string) ([]*model.MovieSearchResult, error
 	}
 	if firstErr != nil {
 		return nil, firstErr
+	}
+	return results, nil
+}
+
+func hasWesternEquivalentResult(keyword string, results []*model.MovieSearchResult) bool {
+	for _, r := range results {
+		if r != nil && number.WesternEquivalent(keyword, r.Number) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeWesternSearchResults(keyword string, primary, secondary []*model.MovieSearchResult) []*model.MovieSearchResult {
+	exact := make([]*model.MovieSearchResult, 0, len(primary)+len(secondary))
+	other := make([]*model.MovieSearchResult, 0, len(primary)+len(secondary))
+	seen := make(map[string]struct{}, len(primary)+len(secondary))
+	appendUnique := func(list []*model.MovieSearchResult) {
+		for _, r := range list {
+			if r == nil {
+				continue
+			}
+			key := r.Provider + ":" + r.ID
+			if r.ID == "" {
+				key = r.Provider + ":" + r.Homepage + ":" + r.Number
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if number.WesternEquivalent(keyword, r.Number) {
+				exact = append(exact, r)
+			} else {
+				other = append(other, r)
+			}
+		}
+	}
+	appendUnique(primary)
+	appendUnique(secondary)
+	return append(exact, other...)
+}
+
+func (jdb *JavDB) SearchMovie(keyword string) ([]*model.MovieSearchResult, error) {
+	if jdb.shouldUseMirror(jdb.searchURL) {
+		mirror, mirrorErr := jdb.getMirrorClient()
+		if mirrorErr == nil && mirror != nil {
+			results, lookupErr := mirror.SearchMovie(keyword)
+			if lookupErr == nil {
+				if len(results) > 0 {
+					log.Printf("JavDB mirror search hit")
+					return results, nil
+				}
+				if jdb.isMirrorOnly(jdb.searchURL) {
+					log.Printf("JavDB mirror search hit")
+					return results, nil
+				}
+				log.Printf("JavDB mirror search returned no results; using origin")
+			} else {
+				mirrorErr = lookupErr
+			}
+		}
+		if jdb.isMirrorOnly(jdb.searchURL) {
+			if mirrorErr != nil {
+				return nil, fmt.Errorf("JavDB mirror search failed: %w", mirrorErr)
+			}
+			return nil, nil
+		}
+		if mirrorErr != nil {
+			log.Printf("JavDB mirror search missed; using origin")
+		}
+	}
+	results, err := jdb.searchMovieOrigin(keyword)
+	if err != nil {
+		return nil, err
+	}
+	if number.IsWestern(keyword) && !hasWesternEquivalentResult(keyword, results) {
+		if alt, ok := number.WesternYearAlternate(keyword); ok {
+			altResults, altErr := jdb.searchMovieOrigin(alt)
+			if altErr != nil {
+				if len(results) == 0 {
+					return nil, altErr
+				}
+				log.Printf("JavDB western alternate search (%s) failed: %v", alt, altErr)
+			} else if len(altResults) > 0 {
+				results = mergeWesternSearchResults(keyword, results, altResults)
+			}
+		}
 	}
 	return results, nil
 }

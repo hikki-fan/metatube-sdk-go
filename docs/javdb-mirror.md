@@ -9,9 +9,10 @@ scraping is disabled unless `mirror-fallback` is explicitly selected.
    `MIRROR_TIMEOUT` (default `8s`).
 2. In the default `mirror-only` mode, mirror errors are returned and empty
    search results stay empty; neither case triggers a JavDB origin request.
-3. `mirror-fallback` explicitly enables JavDB scraping after a mirror error or
-   missing detail record. In that mode, configured CookieCloud recovery can
-   retry an origin request once after a login wall or HTTP 403.
+3. `mirror-fallback` explicitly enables JavDB scraping after a mirror error,
+   missing detail record, or empty search result. In that mode, configured
+   CookieCloud recovery can retry an origin request once after a login wall or
+   HTTP 403.
 4. Origin-page image recovery follows the same mode. Mirror-only mode does not
    request JavDB when a mirror-provided image URL fails to load.
 
