@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,16 +17,22 @@ const cookieCloudLegacyFixture = "U2FsdGVkX18BAgMEBQYHCP3X5ie1vx0F9EQM483GQnqRXn
 const cookieCloudFixedFixture = "mMC74DKRghUinB7WUZ3LNQ8r9pC/Siaji+QUt+E3o5OUD7a5sxOF7XUyrJ4lsd/c4hPlZQmi85gRrAXeRVdKctPCKTG5tqOTjHMzZivyASiJmeU4Qx9oclIeQXPNWq0yz0EFwJTmH+l/S6JzbjWvxQ=="
 
 func TestDecryptCookieCloudLegacy(t *testing.T) {
-	plain, err := decryptCookieCloud(cookieCloudLegacyFixture, "test-uuid", "test-password", "")
-	if err != nil {
-		t.Fatalf("decrypt CookieCloud fixture: %v", err)
+	for _, cryptoType := range []string{"", "legacy", "LEGACY", "aes-256-cbc", "crypto-js"} {
+		plain, err := decryptCookieCloud(cookieCloudLegacyFixture, "test-uuid", "test-password", cryptoType)
+		if err != nil {
+			t.Fatalf("decrypt CookieCloud fixture (%q): %v", cryptoType, err)
+		}
+		var payload cookieCloudPayload
+		if err := json.Unmarshal(plain, &payload); err != nil {
+			t.Fatalf("decode decrypted payload (%q): %v", cryptoType, err)
+		}
+		if got := payload.CookieData[".javdb.com"][0].Value; got != "abc123" {
+			t.Fatalf("unexpected cookie value (%q): %q", cryptoType, got)
+		}
 	}
-	var payload cookieCloudPayload
-	if err := json.Unmarshal(plain, &payload); err != nil {
-		t.Fatalf("decode decrypted payload: %v", err)
-	}
-	if got := payload.CookieData[".javdb.com"][0].Value; got != "abc123" {
-		t.Fatalf("unexpected cookie value: %q", got)
+
+	if _, err := decryptCookieCloud(cookieCloudLegacyFixture, "test-uuid", "test-password", "unknown"); err == nil || !strings.Contains(err.Error(), "unsupported CookieCloud crypto type") {
+		t.Fatalf("expected unsupported CookieCloud crypto type error, got %v", err)
 	}
 }
 

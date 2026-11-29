@@ -195,7 +195,7 @@ func decryptCookieCloud(encrypted, uuid, password, cryptoType string) ([]byte, e
 		}
 		return plain, nil
 	}
-	if typeName != "" && typeName != "aes-256-cbc" && typeName != "crypto-js" {
+	if typeName != "" && typeName != "legacy" && typeName != "aes-256-cbc" && typeName != "crypto-js" {
 		return nil, fmt.Errorf("unsupported CookieCloud crypto type %q", cryptoType)
 	}
 
