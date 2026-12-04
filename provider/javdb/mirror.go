@@ -422,59 +422,26 @@ func (c *mirrorClient) SearchMovie(keyword string) ([]*model.MovieSearchResult, 
 		return []*model.MovieSearchResult{}, nil
 	}
 	family := mirrorNumberFamily(target)
-	value, err := c.cached("search:"+strconv.Itoa(family)+":"+target, func() (mirrorCacheEntry, error) {
-		var query url.Values = make(url.Values)
-		query.Set("q", mirrorSearchQuery(keyword, family))
-		query.Set("page", "1")
-		query.Set("type", "movie")
-		query.Set("limit", "24")
-		var data mirrorDataEnvelope
-		if err := c.requestJSON("/v2/search", query, &data); err != nil {
+	cacheTarget := mirrorSearchCacheTarget(family, target)
+	value, err := c.cached("search:"+strconv.Itoa(family)+":"+cacheTarget, func() (mirrorCacheEntry, error) {
+		primaryQuery := mirrorSearchQuery(keyword, family)
+		results, err := c.searchMovieQuery(primaryQuery, target, family)
+		if err != nil {
 			return mirrorCacheEntry{}, err
 		}
-		if len(data.Movies) == 0 || string(bytes.TrimSpace(data.Movies)) == "null" {
-			return mirrorCacheEntry{}, &mirrorClientError{kind: ErrMirrorInvalidResponse, detail: "missing movies list"}
-		}
-		var movies []mirrorSearchMovie
-		if err := json.Unmarshal(data.Movies, &movies); err != nil {
-			return mirrorCacheEntry{}, &mirrorClientError{kind: ErrMirrorInvalidResponse, detail: "invalid movies list"}
-		}
-		candidates := make([]mirrorSearchMovie, 0, len(movies))
-		seenIDs := make(map[string]struct{}, len(movies))
-		for _, movie := range movies {
-			id := strings.TrimSpace(movie.ID)
-			if !mirrorIDPattern.MatchString(id) || strings.Contains(id, "..") || !mirrorNumbersMatch(family, movie.Number, target) {
-				continue
-			}
-			if _, duplicate := seenIDs[id]; duplicate {
-				continue
-			}
-			if movie.Type != nil && string(bytes.TrimSpace(movie.Type)) != "null" {
-				candidateType, ok := parseMirrorType(movie.Type)
-				if !ok || !mirrorTypeAllowed(family, candidateType) {
-					continue
+		// 欧美片商日期格式（Studio.YY.MM.DD / Studio.YYYY.MM.DD）在 JavDB 镜像索引中
+		// 可能仅以四位或两位年份收录；首次精确筛选无命中时，在镜像内以等价年份补查一次，
+		// 仍严格按目标片商与完整年月日（type=2）过滤，避免回退原站或误认异年/异日/异店条目。
+		if len(results) == 0 && family == 2 {
+			if alt, ok := number.WesternYearAlternate(target); ok {
+				altQuery := mirrorSearchQuery(alt, family)
+				if altQuery != "" && altQuery != primaryQuery {
+					results, err = c.searchMovieQuery(altQuery, target, family)
+					if err != nil {
+						return mirrorCacheEntry{}, err
+					}
 				}
 			}
-			seenIDs[id] = struct{}{}
-			candidates = append(candidates, movie)
-		}
-
-		results := make([]*model.MovieSearchResult, 0, len(candidates))
-		for _, candidate := range candidates {
-			detail, detailErr := c.getMovieInfoByID(candidate.ID)
-			if detailErr != nil {
-				if errors.Is(detailErr, ErrMirrorMismatch) {
-					continue
-				}
-				return mirrorCacheEntry{}, detailErr
-			}
-			if !mirrorNumbersMatch(family, detail.info.Number, target) || !mirrorTypeAllowed(family, detail.typeID) {
-				continue
-			}
-			results = append(results, detail.info.ToSearchResult())
-		}
-		if len(results) > 1 {
-			return mirrorCacheEntry{}, &mirrorClientError{kind: ErrMirrorAmbiguous, detail: target}
 		}
 		return mirrorCacheEntry{results: results}, nil
 	})
@@ -482,6 +449,63 @@ func (c *mirrorClient) SearchMovie(keyword string) ([]*model.MovieSearchResult, 
 		return nil, err
 	}
 	return value.results, nil
+}
+
+func (c *mirrorClient) searchMovieQuery(searchQuery, target string, family int) ([]*model.MovieSearchResult, error) {
+	query := make(url.Values)
+	query.Set("q", searchQuery)
+	query.Set("page", "1")
+	query.Set("type", "movie")
+	query.Set("limit", "24")
+	var data mirrorDataEnvelope
+	if err := c.requestJSON("/v2/search", query, &data); err != nil {
+		return nil, err
+	}
+	if len(data.Movies) == 0 || string(bytes.TrimSpace(data.Movies)) == "null" {
+		return nil, &mirrorClientError{kind: ErrMirrorInvalidResponse, detail: "missing movies list"}
+	}
+	var movies []mirrorSearchMovie
+	if err := json.Unmarshal(data.Movies, &movies); err != nil {
+		return nil, &mirrorClientError{kind: ErrMirrorInvalidResponse, detail: "invalid movies list"}
+	}
+	candidates := make([]mirrorSearchMovie, 0, len(movies))
+	seenIDs := make(map[string]struct{}, len(movies))
+	for _, movie := range movies {
+		id := strings.TrimSpace(movie.ID)
+		if !mirrorIDPattern.MatchString(id) || strings.Contains(id, "..") || !mirrorNumbersMatch(family, movie.Number, target) {
+			continue
+		}
+		if _, duplicate := seenIDs[id]; duplicate {
+			continue
+		}
+		if movie.Type != nil && string(bytes.TrimSpace(movie.Type)) != "null" {
+			candidateType, ok := parseMirrorType(movie.Type)
+			if !ok || !mirrorTypeAllowed(family, candidateType) {
+				continue
+			}
+		}
+		seenIDs[id] = struct{}{}
+		candidates = append(candidates, movie)
+	}
+
+	results := make([]*model.MovieSearchResult, 0, len(candidates))
+	for _, candidate := range candidates {
+		detail, detailErr := c.getMovieInfoByID(candidate.ID)
+		if detailErr != nil {
+			if errors.Is(detailErr, ErrMirrorMismatch) {
+				continue
+			}
+			return nil, detailErr
+		}
+		if !mirrorNumbersMatch(family, detail.info.Number, target) || !mirrorTypeAllowed(family, detail.typeID) {
+			continue
+		}
+		results = append(results, detail.info.ToSearchResult())
+	}
+	if len(results) > 1 {
+		return nil, &mirrorClientError{kind: ErrMirrorAmbiguous, detail: target}
+	}
+	return results, nil
 }
 
 func (c *mirrorClient) SearchActor(keyword string) ([]*model.ActorSearchResult, error) {
@@ -872,9 +896,22 @@ func mirrorTypeAllowed(family, movieType int) bool {
 	return movieType == family
 }
 
+func mirrorSearchCacheTarget(family int, target string) string {
+	// 欧美片商日期格式将两位年份与四位年份归一化为同一缓存键，避免等价查询重复命中镜像。
+	if family == 2 {
+		if canonical, ok := number.WesternCanonical(target); ok {
+			return canonical
+		}
+	}
+	return target
+}
+
 func mirrorNumbersMatch(family int, candidate, target string) bool {
-	if normalizeMirrorNumber(candidate) == target {
+	normalizedCandidate := normalizeMirrorNumber(candidate)
+	if normalizedCandidate == target {
 		return true
 	}
-	return family == 2 && number.WesternEquivalent(candidate, target)
+	// 仅欧美片商日期格式（family == 2）启用两位/四位年份等价精确匹配；
+	// 要求片商名称、展开后完整年份、月份与日期全部严格一致，不接受异年/异日/异店。
+	return family == 2 && number.WesternEquivalent(normalizedCandidate, target)
 }

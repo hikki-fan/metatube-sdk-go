@@ -141,3 +141,98 @@ func TestSearchMovieFromDBMatchesWesternYearAlternate(t *testing.T) {
 	require.Len(t, resultsAll, 1)
 	assert.Equal(t, "nMZPM", resultsAll[0].ID)
 }
+
+func TestSearchMovieAllAndDBWesternRegressions(t *testing.T) {
+	p := &westernSearchTestProvider{
+		name:     "JavDB",
+		priority: 1010,
+		results: []*model.MovieSearchResult{
+			{
+				ID:       "8wXyd",
+				Number:   "tushy.20.11.29",
+				Title:    "Patience",
+				Provider: "JavDB",
+				Homepage: "https://javdb.com/v/8wXyd",
+			},
+			{
+				ID:       "bK3RAA",
+				Number:   "Wifey.25.12.13",
+				Title:    "Other Date Wifey Scene",
+				Provider: "JavDB",
+				Homepage: "https://javdb.com/v/bK3RAA",
+			},
+			{
+				ID:       "yxAR0g",
+				Number:   "Tushy.2026.11.29",
+				Title:    "Horny Babe Wants It In The Ass",
+				Provider: "JavDB",
+				Homepage: "https://javdb.com/v/yxAR0g",
+			},
+			{
+				ID:       "J0qg62",
+				Number:   "Wifey.2026.11.28",
+				Title:    "Mathema-Kitten and Nathaniel",
+				Provider: "JavDB",
+				Homepage: "https://javdb.com/v/J0qg62",
+			},
+		},
+	}
+
+	e := newWesternTestEngine(
+		t,
+		p,
+		&model.MovieInfo{
+			ID:       "J0qg62",
+			Number:   "Wifey.2026.11.28",
+			Title:    "Mathema-Kitten and Nathaniel",
+			Provider: "JavDB",
+			Homepage: "https://javdb.com/v/J0qg62",
+			CoverURL: "https://images.example/J0qg62.jpg",
+		},
+		&model.MovieInfo{
+			ID:       "yxAR0g",
+			Number:   "Tushy.2026.11.29",
+			Title:    "Horny Babe Wants It In The Ass",
+			Provider: "JavDB",
+			Homepage: "https://javdb.com/v/yxAR0g",
+			CoverURL: "https://images.example/yxAR0g.jpg",
+		},
+		&model.MovieInfo{
+			ID:       "8wXyd",
+			Number:   "tushy.20.11.29",
+			Title:    "Patience",
+			Provider: "JavDB",
+			Homepage: "https://javdb.com/v/8wXyd",
+			CoverURL: "https://images.example/8wXyd.jpg",
+		},
+		&model.MovieInfo{
+			ID:       "bK3RAA",
+			Number:   "Wifey.25.12.13",
+			Title:    "Other Date Wifey Scene",
+			Provider: "JavDB",
+			Homepage: "https://javdb.com/v/bK3RAA",
+			CoverURL: "https://images.example/bK3RAA.jpg",
+		},
+	)
+
+	tushyResults, err := e.SearchMovieAll("Tushy.26.11.29", false)
+	require.NoError(t, err)
+	require.NotEmpty(t, tushyResults)
+	assert.Equal(t, "yxAR0g", tushyResults[0].ID)
+
+	wifeyResults, err := e.SearchMovieAll("Wifey.26.11.28", false)
+	require.NoError(t, err)
+	require.NotEmpty(t, wifeyResults)
+	assert.Equal(t, "J0qg62", wifeyResults[0].ID)
+
+	p.results = nil
+	dbWifey, err := e.SearchMovie("Wifey.26.11.28", "JavDB", true)
+	require.NoError(t, err)
+	require.Len(t, dbWifey, 1)
+	assert.Equal(t, "J0qg62", dbWifey[0].ID)
+
+	dbTushy, err := e.SearchMovie("Tushy.26.11.29", "JavDB", true)
+	require.NoError(t, err)
+	require.Len(t, dbTushy, 1)
+	assert.Equal(t, "yxAR0g", dbTushy[0].ID)
+}

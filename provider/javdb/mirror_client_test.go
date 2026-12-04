@@ -526,9 +526,11 @@ func TestMirrorClientUsesEncodedSearchParameters(t *testing.T) {
 
 func TestMirrorClientSearchMatchesWesternYearAlternate(t *testing.T) {
 	const matchedID = "WwzOqg"
+	var searchQueries []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v2/search":
+			searchQueries = append(searchQueries, r.URL.Query().Get("q"))
 			mirrorTestWriteJSON(w, map[string]any{
 				"success": 1,
 				"data": map[string]any{"movies": []map[string]any{
@@ -554,5 +556,237 @@ func TestMirrorClientSearchMatchesWesternYearAlternate(t *testing.T) {
 	require.Len(t, results, 1)
 	assert.Equal(t, matchedID, results[0].ID)
 	assert.Equal(t, "Deeper.2026.08.27", results[0].Number)
+	assert.Equal(t, []string{"DEEPER.26.08.27"}, searchQueries, "首次精确命中时不应发起多余的年份补查")
 	assert.False(t, mirrorNumbersMatch(2, "deeper.20.08.27", "DEEPER.26.08.27"))
+}
+
+func TestMirrorClientSearchWesternFourDigitYearFallback(t *testing.T) {
+	t.Run("Wifey.26.11.28 resolves J0qg62 and rejects bK3RAA", func(t *testing.T) {
+		var searchQueries []string
+		var detailIDs []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v2/search":
+				q := r.URL.Query().Get("q")
+				searchQueries = append(searchQueries, q)
+				switch q {
+				case "WIFEY.26.11.28":
+					mirrorTestWriteJSON(w, map[string]any{
+						"success": 1,
+						"data":    map[string]any{"movies": []any{}},
+					})
+				case "WIFEY.2026.11.28":
+					mirrorTestWriteJSON(w, map[string]any{
+						"success": 1,
+						"data": map[string]any{"movies": []map[string]any{
+							mirrorTestMovie("bK3RAA", "Wifey.25.12.13", 2),
+							mirrorTestMovie("WrongDay", "Wifey.2026.11.29", 2),
+							mirrorTestMovie("WrongStudio", "Tushy.2026.11.28", 2),
+							mirrorTestMovie("J0qg62", "Wifey.2026.11.28", 2),
+						}},
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			case "/v4/movies/J0qg62":
+				detailIDs = append(detailIDs, "J0qg62")
+				mirrorTestWriteJSON(w, map[string]any{
+					"success": 1,
+					"data":    map[string]any{"movie": mirrorTestMovie("J0qg62", "Wifey.2026.11.28", 2)},
+				})
+			default:
+				detailIDs = append(detailIDs, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		client, err := newMirrorClient(server.URL, "", time.Second)
+		require.NoError(t, err)
+
+		results, err := client.SearchMovie("Wifey.26.11.28")
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, "J0qg62", results[0].ID)
+		assert.Equal(t, "Wifey.2026.11.28", results[0].Number)
+		assert.Equal(t, []string{"WIFEY.26.11.28", "WIFEY.2026.11.28"}, searchQueries)
+		assert.Equal(t, []string{"J0qg62"}, detailIDs)
+
+		// 四位年份等价查询应命中同一缓存，不再重复请求镜像。
+		cachedResults, err := client.SearchMovie("Wifey.2026.11.28")
+		require.NoError(t, err)
+		require.Len(t, cachedResults, 1)
+		assert.Equal(t, "J0qg62", cachedResults[0].ID)
+		assert.Equal(t, []string{"WIFEY.26.11.28", "WIFEY.2026.11.28"}, searchQueries)
+	})
+
+	t.Run("Tushy.26.11.29 resolves yxAR0g and rejects 8wXyd", func(t *testing.T) {
+		var searchQueries []string
+		var detailIDs []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v2/search":
+				q := r.URL.Query().Get("q")
+				searchQueries = append(searchQueries, q)
+				switch q {
+				case "TUSHY.26.11.29":
+					// 模拟真实镜像仅返回 2020-11-29 旧片 8wXyd 的场景。
+					mirrorTestWriteJSON(w, map[string]any{
+						"success": 1,
+						"data": map[string]any{"movies": []map[string]any{
+							mirrorTestMovie("8wXyd", "tushy.20.11.29", 2),
+						}},
+					})
+				case "TUSHY.2026.11.29":
+					mirrorTestWriteJSON(w, map[string]any{
+						"success": 1,
+						"data": map[string]any{"movies": []map[string]any{
+							mirrorTestMovie("8wXyd", "tushy.20.11.29", 2),
+							mirrorTestMovie("WrongDay", "Tushy.2026.11.28", 2),
+							mirrorTestMovie("WrongStudio", "Wifey.2026.11.29", 2),
+							mirrorTestMovie("yxAR0g", "Tushy.2026.11.29", 2),
+						}},
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			case "/v4/movies/yxAR0g":
+				detailIDs = append(detailIDs, "yxAR0g")
+				mirrorTestWriteJSON(w, map[string]any{
+					"success": 1,
+					"data":    map[string]any{"movie": mirrorTestMovie("yxAR0g", "Tushy.2026.11.29", 2)},
+				})
+			default:
+				detailIDs = append(detailIDs, r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		client, err := newMirrorClient(server.URL, "", time.Second)
+		require.NoError(t, err)
+
+		results, err := client.SearchMovie("Tushy.26.11.29")
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, "yxAR0g", results[0].ID)
+		assert.Equal(t, "Tushy.2026.11.29", results[0].Number)
+		assert.Equal(t, []string{"TUSHY.26.11.29", "TUSHY.2026.11.29"}, searchQueries)
+		assert.Equal(t, []string{"yxAR0g"}, detailIDs)
+	})
+
+	t.Run("rejects wrong year day studio without false positives", func(t *testing.T) {
+		var detailRequests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/search" {
+				mirrorTestWriteJSON(w, map[string]any{
+					"success": 1,
+					"data": map[string]any{"movies": []map[string]any{
+						mirrorTestMovie("8wXyd", "tushy.20.11.29", 2),
+						mirrorTestMovie("bK3RAA", "Wifey.2025.12.13", 2),
+						mirrorTestMovie("WrongDay", "Tushy.2026.11.28", 2),
+						mirrorTestMovie("WrongStudio", "Wifey.2026.11.29", 2),
+					}},
+				})
+				return
+			}
+			detailRequests.Add(1)
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(server.Close)
+		client, err := newMirrorClient(server.URL, "", time.Second)
+		require.NoError(t, err)
+
+		results, err := client.SearchMovie("Tushy.26.11.29")
+		require.NoError(t, err)
+		assert.Empty(t, results)
+		assert.Zero(t, detailRequests.Load())
+
+		results, err = client.SearchMovie("Wifey.26.11.28")
+		require.NoError(t, err)
+		assert.Empty(t, results)
+		assert.Zero(t, detailRequests.Load())
+	})
+
+	t.Run("four digit input falls back to two digit western query", func(t *testing.T) {
+		var searchQueries []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v2/search":
+				q := r.URL.Query().Get("q")
+				searchQueries = append(searchQueries, q)
+				if q == "BIGTITSROUNDASSES.18.11.08" {
+					mirrorTestWriteJSON(w, map[string]any{
+						"success": 1,
+						"data": map[string]any{"movies": []map[string]any{
+							mirrorTestMovie("nMZPM", "BigTitsRoundAsses.18.11.08", 2),
+						}},
+					})
+					return
+				}
+				mirrorTestWriteJSON(w, map[string]any{"success": 1, "data": map[string]any{"movies": []any{}}})
+			case "/v4/movies/nMZPM":
+				mirrorTestWriteJSON(w, map[string]any{
+					"success": 1,
+					"data":    map[string]any{"movie": mirrorTestMovie("nMZPM", "BigTitsRoundAsses.18.11.08", 2)},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		client, err := newMirrorClient(server.URL, "", time.Second)
+		require.NoError(t, err)
+
+		results, err := client.SearchMovie("BigTitsRoundAsses.2018.11.08")
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, "nMZPM", results[0].ID)
+		assert.Equal(t, []string{"BIGTITSROUNDASSES.2018.11.08", "BIGTITSROUNDASSES.18.11.08"}, searchQueries)
+	})
+
+	t.Run("propagates mirror error during western alternate lookup", func(t *testing.T) {
+		var searchQueries []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/search" {
+				q := r.URL.Query().Get("q")
+				searchQueries = append(searchQueries, q)
+				if q == "WIFEY.26.11.28" {
+					mirrorTestWriteJSON(w, map[string]any{"success": 1, "data": map[string]any{"movies": []any{}}})
+					return
+				}
+				http.Error(w, "mirror unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(server.Close)
+		client, err := newMirrorClient(server.URL, "", time.Second)
+		require.NoError(t, err)
+
+		_, err = client.SearchMovie("Wifey.26.11.28")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrMirrorInvalidResponse)
+		assert.Equal(t, []string{"WIFEY.26.11.28", "WIFEY.2026.11.28"}, searchQueries)
+	})
+
+	t.Run("non-western numbers do not trigger alternate search", func(t *testing.T) {
+		var searchQueries []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/search" {
+				searchQueries = append(searchQueries, r.URL.Query().Get("q"))
+				mirrorTestWriteJSON(w, map[string]any{"success": 1, "data": map[string]any{"movies": []any{}}})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(server.Close)
+		client, err := newMirrorClient(server.URL, "", time.Second)
+		require.NoError(t, err)
+
+		for _, kw := range []string{"ABP-123", "FC2-PPV-3972042", "080114_01"} {
+			results, err := client.SearchMovie(kw)
+			require.NoError(t, err)
+			assert.Empty(t, results)
+		}
+		assert.Equal(t, []string{"ABP-123", "FC2-3972042", "080114_01"}, searchQueries)
+	})
 }

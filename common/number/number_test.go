@@ -271,9 +271,15 @@ func TestWesternYearAlternateAndEquivalent(t *testing.T) {
 	}{
 		{"Deeper.26.08.27", "Deeper.2026.08.27", true},
 		{"Deeper.2026.08.27", "Deeper.26.08.27", true},
+		{"Wifey.26.11.28", "Wifey.2026.11.28", true},
+		{"Wifey.2026.11.28", "Wifey.26.11.28", true},
+		{"Tushy.26.11.29", "Tushy.2026.11.29", true},
+		{"Tushy.2026.11.29", "Tushy.26.11.29", true},
 		{"Studio.99.12.31", "Studio.1999.12.31", true},
 		{"Studio.1999.12.31", "Studio.99.12.31", true},
 		{"Deeper.26.08.27-C", "Deeper.2026.08.27", true},
+		{"Studio.1969.01.02", "", false},
+		{"Studio.2070.01.02", "", false},
 		{"ABP-123", "", false},
 		{"Studio.2026.13.01", "", false},
 	} {
@@ -282,10 +288,32 @@ func TestWesternYearAlternateAndEquivalent(t *testing.T) {
 		assert.Equal(t, unit.alt, alt, unit.orig)
 	}
 
+	for _, unit := range []struct {
+		orig      string
+		canonical string
+		wantOK    bool
+	}{
+		{"Wifey.26.11.28", "Wifey.2026.11.28", true},
+		{"Wifey.2026.11.28", "Wifey.2026.11.28", true},
+		{"Tushy.26.11.29-UC", "Tushy.2026.11.29", true},
+		{"Studio.99.12.31", "Studio.1999.12.31", true},
+		{"ABP-123", "", false},
+	} {
+		canonical, ok := WesternCanonical(unit.orig)
+		assert.Equal(t, unit.wantOK, ok, unit.orig)
+		assert.Equal(t, unit.canonical, canonical, unit.orig)
+	}
+
 	assert.True(t, WesternEquivalent("Deeper.26.08.27", "Deeper.2026.08.27"))
 	assert.True(t, WesternEquivalent("Deeper.2026.08.27", "deeper.26.08.27-C"))
+	assert.True(t, WesternEquivalent("Wifey.26.11.28", "Wifey.2026.11.28"))
+	assert.True(t, WesternEquivalent("Tushy.26.11.29", "Tushy.2026.11.29"))
 	assert.True(t, WesternEquivalent("Studio.99.12.31", "Studio.1999.12.31"))
 	assert.False(t, WesternEquivalent("Deeper.26.08.27", "deeper.20.08.27"))
+	assert.False(t, WesternEquivalent("Tushy.26.11.29", "tushy.20.11.29"))
+	assert.False(t, WesternEquivalent("Wifey.26.11.28", "Wifey.25.12.13"))
+	assert.False(t, WesternEquivalent("Wifey.26.11.28", "Wifey.2025.12.13"))
+	assert.False(t, WesternEquivalent("Wifey.26.11.28", "Tushy.2026.11.28"))
 	assert.False(t, WesternEquivalent("Deeper.26.08.27", "Deeper.26.08.28"))
 	assert.False(t, WesternEquivalent("ABP-123", "ABP-123"))
 }

@@ -66,6 +66,13 @@ untracked environment.
   change, and no changes to AutoFilm download/organization configuration or
   the plugin UI are needed.
 
+## 欧美片商日期格式匹配与年份补查说明
+
+- **等价精确匹配**：对于欧美片商日期格式（`Studio.YY.MM.DD` 与 `Studio.YYYY.MM.DD`，可含 `-C`/`-UC` 字幕后缀，对应镜像类型 `type=2`），镜像搜索与本地/引擎比对将两位年份与四位年份视为等价（`00-69` 展开为 `2000-2069`，`70-99` 展开为 `1970-1999`）。
+- **镜像内 YYYY/YY 自动补查**：在 `mirrorClient.SearchMovie` 搜索链中，先以原输入归一化后的番号查询镜像 `/v2/search`；若首次查询经严格精确筛选后无命中（例如镜像仅按四位年份收录 `Wifey.2026.11.28` 或 `Tushy.2026.11.29`，按 `Wifey.26.11.28` 返回空或按 `Tushy.26.11.29` 仅返回旧年 `8wXyd`），会自动在镜像内使用等价年份（如 `WIFEY.2026.11.28`、`TUSHY.2026.11.29`）补查一次，命中后直接返回而无需回退 JavDB 原站。
+- **防误认约束**：搜索列表初筛与详情 `/v4/movies/{id}` 二次复验均强制校验片商一致、展开后完整年月日一致且类型为欧美（`type=2`），不会误认异年、异日或异店条目（例如 `Wifey.26.11.28` 仅匹配 `J0qg62` 而不认 `bK3RAA`，`Tushy.26.11.29` 仅匹配 `yxAR0g` 而不认 `8wXyd`）。
+- **缓存共享与非欧美保留**：欧美两位年份与四位年份查询共享同一镜像搜索缓存键；非欧美番号（有码 `type=0`、无码 `type=1`、FC2 `type=3` 及混合类型）不触发年份补查，完全保留既有检索与匹配行为。
+
 ## Troubleshooting
 
 - **Metadata looks stale after enabling/disabling the mirror:** existing

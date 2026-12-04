@@ -1194,17 +1194,23 @@ func (jdb *JavDB) SearchMovie(keyword string) ([]*model.MovieSearchResult, error
 	if err != nil {
 		return nil, err
 	}
-	if number.IsWestern(keyword) && !hasWesternEquivalentResult(keyword, results) {
-		if alt, ok := number.WesternYearAlternate(keyword); ok {
-			altResults, altErr := jdb.searchMovieOrigin(alt)
-			if altErr != nil {
-				if len(results) == 0 {
-					return nil, altErr
+	if number.IsWestern(keyword) {
+		if !hasWesternEquivalentResult(keyword, results) {
+			if alt, ok := number.WesternYearAlternate(keyword); ok {
+				altResults, altErr := jdb.searchMovieOrigin(alt)
+				if altErr != nil {
+					if len(results) == 0 {
+						return nil, altErr
+					}
+					log.Printf("JavDB western alternate search (%s) failed: %v", alt, altErr)
+				} else if len(altResults) > 0 {
+					results = mergeWesternSearchResults(keyword, results, altResults)
 				}
-				log.Printf("JavDB western alternate search (%s) failed: %v", alt, altErr)
-			} else if len(altResults) > 0 {
-				results = mergeWesternSearchResults(keyword, results, altResults)
 			}
+		} else if len(results) > 1 {
+			// 原站首次查询虽已包含等价匹配，但可能被异日/异年条目压在后面（例如 bK3RAA 排首位、J0qg62 在后），
+			// 此处统一将欧美等价精确匹配置顶，保证单源 provider=JavDB 检索结果首位准确。
+			results = mergeWesternSearchResults(keyword, results, nil)
 		}
 	}
 	return results, nil

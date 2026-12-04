@@ -40,7 +40,21 @@ func IsWestern(s string) bool {
 	return ok
 }
 
+// WesternCanonical returns the canonical 4-digit year representation
+// (Studio.YYYY.MM.DD) for a Western scene number, preserving studio casing
+// while stripping any optional -C/-UC subtitle suffix.
+// 欧美片商日期格式规范化为四位年份（00-69 => 2000-2069，70-99 => 1970-1999），
+// 供缓存键归一化与等价比对使用。
+func WesternCanonical(s string) (string, bool) {
+	studio, year, month, day, ok := parseWesternParts(s)
+	if !ok {
+		return "", false
+	}
+	return studio + "." + expandWesternYear(year) + "." + month + "." + day, true
+}
+
 // WesternYearAlternate converts between 2-digit and 4-digit year formats for Western scene numbers.
+// 在欧美片商日期格式的两位年份与四位年份之间互相转换，仅生成与原值等价的年份写法。
 func WesternYearAlternate(s string) (string, bool) {
 	studio, year, month, day, ok := parseWesternParts(s)
 	if !ok {
@@ -51,7 +65,12 @@ func WesternYearAlternate(s string) (string, bool) {
 	case 2:
 		altYear = expandWesternYear(year)
 	case 4:
-		altYear = year[2:]
+		shortYear := year[2:]
+		// 仅当两位年份可无歧义还原为原四位年份（1970-2069）时才生成短年份补查词。
+		if expandWesternYear(shortYear) != year {
+			return "", false
+		}
+		altYear = shortYear
 	default:
 		return "", false
 	}
