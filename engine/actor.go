@@ -13,6 +13,7 @@ import (
 	"github.com/metatube-community/metatube-sdk-go/collection/slices"
 	"github.com/metatube-community/metatube-sdk-go/common/comparer"
 	"github.com/metatube-community/metatube-sdk-go/common/parser"
+	"github.com/metatube-community/metatube-sdk-go/database"
 	"github.com/metatube-community/metatube-sdk-go/engine/providerid"
 	"github.com/metatube-community/metatube-sdk-go/model"
 	mt "github.com/metatube-community/metatube-sdk-go/provider"
@@ -151,7 +152,7 @@ func (e *Engine) getActorInfoFromDB(provider mt.ActorProvider, id string) (*mode
 	info := &model.ActorInfo{}
 	err := e.db. // Exact match here.
 			Where("provider = ?", provider.Name()).
-			Where("id = ? COLLATE NOCASE", id).
+			Where(database.MetadataID(provider.Name(), id)).
 			First(info).Error
 	return info, err
 }

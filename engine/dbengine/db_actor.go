@@ -21,10 +21,9 @@ var _ actorEngine = (*engine)(nil)
 func (e *engine) GetActorInfo(pid providerid.ProviderID) (*model.ActorInfo, error) {
 	info := &model.ActorInfo{}
 	err := e.DB().
-		Where( // Exact match here.
-			`provider COLLATE NOCASE = ? AND id COLLATE NOCASE = ?`,
-			pid.Provider, pid.ID,
-		).First(info).Error
+		Where("provider COLLATE NOCASE = ?", pid.Provider).
+		Where(database.MetadataID(pid.Provider, pid.ID)).
+		First(info).Error
 	return info, err
 }
 

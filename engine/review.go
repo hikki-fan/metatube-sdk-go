@@ -6,6 +6,7 @@ import (
 	"gorm.io/datatypes"
 	"gorm.io/gorm/clause"
 
+	"github.com/metatube-community/metatube-sdk-go/database"
 	"github.com/metatube-community/metatube-sdk-go/engine/providerid"
 	"github.com/metatube-community/metatube-sdk-go/model"
 	mt "github.com/metatube-community/metatube-sdk-go/provider"
@@ -15,7 +16,7 @@ func (e *Engine) getMovieReviewsFromDB(provider mt.MovieProvider, id string) (*m
 	info := &model.MovieReviewInfo{}
 	err := e.db. // Exact match here.
 			Where("provider = ?", provider.Name()).
-			Where("id = ? COLLATE NOCASE", id).
+			Where(database.MetadataID(provider.Name(), id)).
 			First(info).Error
 	return info, err
 }

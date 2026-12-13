@@ -13,22 +13,21 @@ import (
 	"github.com/metatube-community/metatube-sdk-go/collection/slices"
 	"github.com/metatube-community/metatube-sdk-go/common/comparer"
 	"github.com/metatube-community/metatube-sdk-go/common/number"
+	"github.com/metatube-community/metatube-sdk-go/database"
 	"github.com/metatube-community/metatube-sdk-go/engine/providerid"
 	"github.com/metatube-community/metatube-sdk-go/model"
 	mt "github.com/metatube-community/metatube-sdk-go/provider"
 )
 
-func (e *Engine) searchMovieFromDB(keyword string, provider mt.MovieProvider, all bool) (results []*model.MovieSearchResult, err error) {
+func (e *Engine) searchMovieFromDB(keyword, rawID string, provider mt.MovieProvider) (results []*model.MovieSearchResult, err error) {
 	var infos []*model.MovieInfo
 	tx := e.db.
-		// Note: keyword might be an ID or just a regular number, so we should
-		// query both of them for best match. Also, case should not matter.
 		Where("number = ? COLLATE NOCASE", keyword).
-		Or("id = ? COLLATE NOCASE", keyword)
+		Or(database.MovieSearchID(rawID, keyword))
 	if alt, ok := number.WesternYearAlternate(keyword); ok {
 		tx = tx.Or("number = ? COLLATE NOCASE", alt)
 	}
-	if all {
+	if provider == nil {
 		err = tx.Find(&infos).Error
 	} else {
 		err = e.db.
@@ -48,15 +47,15 @@ func (e *Engine) searchMovieFromDB(keyword string, provider mt.MovieProvider, al
 	return
 }
 
-func (e *Engine) searchMovie(keyword string, provider mt.MovieProvider, fallback bool) (results []*model.MovieSearchResult, err error) {
+func (e *Engine) searchMovie(keyword string, provider mt.MovieProvider, fallbackID string) (results []*model.MovieSearchResult, err error) {
 	// Regular keyword searching.
 	if searcher, ok := provider.(mt.MovieSearcher); ok {
 		if keyword = searcher.NormalizeMovieKeyword(keyword); keyword == "" {
 			return nil, mt.ErrInvalidKeyword
 		}
-		if fallback {
+		if fallbackID != "" {
 			defer func() {
-				if innerResults, innerErr := e.searchMovieFromDB(keyword, provider, false);
+				if innerResults, innerErr := e.searchMovieFromDB(keyword, fallbackID, provider);
 				// ignore DB query error.
 				innerErr == nil && len(innerResults) > 0 {
 					// overwrite error.
@@ -80,6 +79,10 @@ func (e *Engine) searchMovie(keyword string, provider mt.MovieProvider, fallback
 }
 
 func (e *Engine) SearchMovie(keyword, name string, fallback bool) ([]*model.MovieSearchResult, error) {
+	var fallbackID string
+	if fallback {
+		fallbackID = strings.TrimSpace(keyword)
+	}
 	if keyword = number.Trim(keyword); keyword == "" {
 		return nil, mt.ErrInvalidKeyword
 	}
@@ -87,7 +90,7 @@ func (e *Engine) SearchMovie(keyword, name string, fallback bool) ([]*model.Movi
 	if err != nil {
 		return nil, err
 	}
-	return e.searchMovie(keyword, provider, fallback)
+	return e.searchMovie(keyword, provider, fallbackID)
 }
 
 func (e *Engine) searchMovieAll(keyword string) (results []*model.MovieSearchResult, err error) {
@@ -108,7 +111,7 @@ func (e *Engine) searchMovieAll(keyword string) (results []*model.MovieSearchRes
 		// Async searching.
 		go func(provider mt.MovieProvider) {
 			defer wg.Done()
-			innerResults, innerErr := e.searchMovie(keyword, provider, false)
+			innerResults, innerErr := e.searchMovie(keyword, provider, "")
 			respCh <- response{
 				Results:   innerResults,
 				Error:     innerErr,
@@ -150,6 +153,7 @@ func (e *Engine) searchMovieAll(keyword string) (results []*model.MovieSearchRes
 
 // SearchMovieAll searches the keyword from all providers.
 func (e *Engine) SearchMovieAll(keyword string, fallback bool) (results []*model.MovieSearchResult, err error) {
+	rawID := strings.TrimSpace(keyword)
 	if keyword = number.Trim(keyword); keyword == "" {
 		return nil, mt.ErrInvalidKeyword
 	}
@@ -190,7 +194,7 @@ func (e *Engine) SearchMovieAll(keyword string, fallback bool) (results []*model
 
 	if fallback /* query database for missing results  */ {
 		defer func() {
-			if innerResults, innerErr := e.searchMovieFromDB(keyword, nil, true);
+			if innerResults, innerErr := e.searchMovieFromDB(keyword, rawID, nil);
 			// ignore DB query error.
 			innerErr == nil && len(innerResults) > 0 {
 				// overwrite error.
@@ -209,7 +213,7 @@ func (e *Engine) getMovieInfoFromDB(provider mt.MovieProvider, id string) (*mode
 	info := &model.MovieInfo{}
 	err := e.db. // Exact match here.
 			Where("provider = ?", provider.Name()).
-			Where("id = ? COLLATE NOCASE", id).
+			Where(database.MetadataID(provider.Name(), id)).
 			First(info).Error
 	return info, err
 }

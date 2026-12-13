@@ -24,10 +24,9 @@ var _ movieEngine = (*engine)(nil)
 func (e *engine) GetMovieInfo(pid providerid.ProviderID) (*model.MovieInfo, error) {
 	info := &model.MovieInfo{}
 	err := e.DB().
-		Where( // Exact match here.
-			`provider COLLATE NOCASE = ? AND id COLLATE NOCASE = ?`,
-			pid.Provider, pid.ID,
-		).First(info).Error
+		Where("provider COLLATE NOCASE = ?", pid.Provider).
+		Where(database.MetadataID(pid.Provider, pid.ID)).
+		First(info).Error
 	return info, err
 }
 
@@ -51,20 +50,18 @@ func (e *engine) SearchMovie(keyword string, opts MovieSearchOptions) ([]*model.
 		tx = tx.Where(`provider COLLATE NOCASE = ?`, opts.Provider)
 	}
 
-	// Note: keyword can be an ID, a number, or a title, so we should
-	// query all of them for a better match. Also, it's case-insensitive.
 	pattern := "%" + keyword + "%"
 	if e.Driver() == database.Postgres {
 		tx = tx.Where(
 			`(
 			  number COLLATE NOCASE = ?
-			  OR id COLLATE NOCASE = ?
+			  OR ?
 			  OR number ILIKE ?
 			  OR title ILIKE ?
 			  OR similarity(number, ?) > ?
 			  OR similarity(title, ?) > ?
 			)`,
-			keyword, keyword,
+			keyword, database.MovieSearchID(keyword, keyword),
 			pattern, pattern,
 			keyword, opts.Thresholds.Number,
 			keyword, opts.Thresholds.Title,
@@ -73,9 +70,9 @@ func (e *engine) SearchMovie(keyword string, opts MovieSearchOptions) ([]*model.
 		tx = tx.Where(
 			`(
 			  number COLLATE NOCASE = ?
-			  OR id COLLATE NOCASE = ?
+			  OR (provider COLLATE NOCASE = 'JavDB' AND instr(id, ?) > 0)
+			  OR (provider COLLATE NOCASE <> 'JavDB' AND id LIKE ? COLLATE NOCASE)
 			  OR number LIKE ? COLLATE NOCASE
-			  OR id LIKE ? COLLATE NOCASE
 			  OR title LIKE ? COLLATE NOCASE
 			)`,
 			keyword, keyword,
@@ -109,10 +106,9 @@ func (e *engine) SearchMovie(keyword string, opts MovieSearchOptions) ([]*model.
 func (e *engine) GetMovieReviewInfo(pid providerid.ProviderID) (*model.MovieReviewInfo, error) {
 	info := &model.MovieReviewInfo{}
 	err := e.DB().
-		Where( // Exact match here.
-			`provider COLLATE NOCASE = ? AND id COLLATE NOCASE = ?`,
-			pid.Provider, pid.ID,
-		).First(info).Error
+		Where("provider COLLATE NOCASE = ?", pid.Provider).
+		Where(database.MetadataID(pid.Provider, pid.ID)).
+		First(info).Error
 	return info, err
 }
 
