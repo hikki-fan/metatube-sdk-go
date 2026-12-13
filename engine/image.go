@@ -164,7 +164,8 @@ func shouldDecodeJavDBImage(provider mt.Provider, rawURL string) bool {
 		return false
 	}
 	parsed, err := url.Parse(rawURL)
-	return err == nil && strings.EqualFold(parsed.Hostname(), "tp.spfcas.com")
+	return err == nil && (strings.EqualFold(parsed.Hostname(), "tp.spfcas.com") ||
+		strings.EqualFold(parsed.Hostname(), "tp.mllsh.com"))
 }
 
 func (e *Engine) getPreferredMovieImageURLAndInfo(pid providerid.ProviderID, thumb bool) (url string, info *model.MovieInfo, err error) {

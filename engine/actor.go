@@ -46,9 +46,15 @@ func (e *Engine) searchActor(keyword string, provider mt.Provider, fallback bool
 					return // ignore error or empty.
 				}
 				const minSimilarity = 0.3
+				var exact *model.ActorSearchResult
+				if provider.Name() == javDBActorProviderName {
+					exact = uniqueMatchingActor(results, []string{keyword})
+				}
 				ps := new(slices.WeightedSlice[*model.ActorSearchResult, float64])
 				for _, result := range results {
-					if similarity := comparer.Compare(result.Name, keyword); similarity >= minSimilarity {
+					if exact != nil && result == exact {
+						ps.Append(result, 1)
+					} else if similarity := comparer.Compare(result.Name, keyword); similarity >= minSimilarity {
 						ps.Append(result, similarity)
 					}
 				}

@@ -201,7 +201,7 @@ func (jdb *JavDBActor) SetCookies(rawURL string, cookies []*http.Cookie) error {
 //	MT_ACTOR_PROVIDER_JAVDBACTOR__COOKIECLOUD_REFRESH_INTERVAL (optional)
 //	MT_ACTOR_PROVIDER_JAVDBACTOR__COOKIECLOUD_USER_AGENT (optional; TLS fingerprint stays Chrome 150)
 //	MT_ACTOR_PROVIDER_JAVDBACTOR__BASE_URL (optional, defaults to https://javdb.com/)
-//	MT_ACTOR_PROVIDER_JAVDBACTOR__MIRROR_ENABLED (optional, defaults to true)
+//	MT_ACTOR_PROVIDER_JAVDBACTOR__MIRROR_ENABLED (optional, defaults to false)
 //	MT_ACTOR_PROVIDER_JAVDBACTOR__MIRROR_BASE_URL (optional, defaults to https://jdforrepam.com/api)
 //	MT_ACTOR_PROVIDER_JAVDBACTOR__MIRROR_TIMEOUT (optional, defaults to 8s)
 //	MT_ACTOR_PROVIDER_JAVDBACTOR__MIRROR_MODE (optional, defaults to mirror-only)

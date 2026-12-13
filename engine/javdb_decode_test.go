@@ -43,9 +43,11 @@ func TestGetImageByURLDecodesScopedJavDBImages(t *testing.T) {
 		t.Run(providerName, func(t *testing.T) {
 			app := &Engine{}
 			provider := &javDBImageTestProvider{name: providerName, body: encoded}
-			img, err := app.getImageByURL(provider, javDBImageTestHost)
-			require.NoError(t, err)
-			assert.Equal(t, image.Rect(0, 0, 8, 8), img.Bounds())
+			for _, imageURL := range []string{javDBImageTestHost, "https://tp.mllsh.com/covers/encoded.jpg"} {
+				img, err := app.getImageByURL(provider, imageURL)
+				require.NoError(t, err)
+				assert.Equal(t, image.Rect(0, 0, 8, 8), img.Bounds())
+			}
 		})
 	}
 }
@@ -82,6 +84,9 @@ func TestGetImageByURLKeepsJavDBDecoderScoped(t *testing.T) {
 func TestShouldDecodeJavDBImageUsesExactHostname(t *testing.T) {
 	provider := &javDBImageTestProvider{name: "JavDB"}
 	assert.True(t, shouldDecodeJavDBImage(provider, "https://TP.SPFCAS.COM:8443/image.jpg?token=x"))
+	assert.True(t, shouldDecodeJavDBImage(provider, "https://TP.MLLSH.COM/image.jpg"))
+	assert.False(t, shouldDecodeJavDBImage(provider, "https://tp.mllsh.com.example/image.jpg"))
+	assert.False(t, shouldDecodeJavDBImage(&javDBImageTestProvider{name: "Other"}, "https://tp.mllsh.com/image.jpg"))
 	assert.False(t, shouldDecodeJavDBImage(provider, "https://tp.spfcas.com.evil/image.jpg"))
 	assert.False(t, shouldDecodeJavDBImage(provider, "not a URL"))
 }

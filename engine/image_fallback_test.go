@@ -221,6 +221,7 @@ func TestJavDBMirrorOnlyImagePipelineDoesNotRequestOrigin(t *testing.T) {
 	t.Cleanup(proxyServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", "http://mirror.test/api")
 	config.Set("mirror_timeout", "1s")
 	imageProvider := &javDBImagePipelineProvider{JavDB: javdb.New()}

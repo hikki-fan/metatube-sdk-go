@@ -65,7 +65,7 @@ const (
 	movieURL  = "https://javdb.com/v/%s"
 	searchURL = "https://javdb.com/search?f=all&q=%s"
 
-	defaultMirrorEnabled = true
+	defaultMirrorEnabled = false
 	defaultMirrorBaseURL = "https://jdforrepam.com/api"
 	defaultMirrorTimeout = 8 * time.Second
 	defaultMirrorMode    = mirrorModeOnly
@@ -409,7 +409,7 @@ func (jdb *JavDB) SetCookies(rawURL string, cookies []*http.Cookie) error {
 //	MT_MOVIE_PROVIDER_JAVDB__COOKIECLOUD_REFRESH_INTERVAL (optional)
 //	MT_MOVIE_PROVIDER_JAVDB__COOKIECLOUD_USER_AGENT (optional; TLS fingerprint stays Chrome 150)
 //	MT_MOVIE_PROVIDER_JAVDB__BASE_URL (optional, defaults to https://javdb.com/)
-//	MT_MOVIE_PROVIDER_JAVDB__MIRROR_ENABLED (optional, defaults to true)
+//	MT_MOVIE_PROVIDER_JAVDB__MIRROR_ENABLED (optional, defaults to false)
 //	MT_MOVIE_PROVIDER_JAVDB__MIRROR_BASE_URL (optional, defaults to https://jdforrepam.com/api)
 //	MT_MOVIE_PROVIDER_JAVDB__MIRROR_TIMEOUT (optional, defaults to 8s)
 //	MT_MOVIE_PROVIDER_JAVDB__MIRROR_MODE (optional, defaults to mirror-only; mirror-fallback enables origin scraping)

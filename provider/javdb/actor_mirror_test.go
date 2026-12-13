@@ -105,6 +105,7 @@ func TestJavDBActorMirrorOnlyUsesMirrorForDetailAndSearch(t *testing.T) {
 	t.Cleanup(mirrorServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", mirrorServer.URL)
 	config.Set("mirror_timeout", "1s")
 	actor := NewActor()
@@ -142,6 +143,7 @@ func TestJavDBActorMirrorOnlyPropagatesSearchErrorsWithoutSourceFallback(t *test
 	t.Cleanup(mirrorServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", mirrorServer.URL)
 	config.Set("mirror_timeout", "1s")
 	actor := NewActor()
@@ -170,6 +172,7 @@ func TestJavDBActorMirrorFallbackSearchUsesSourceAfterMirrorError(t *testing.T) 
 	t.Cleanup(mirrorServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", mirrorServer.URL)
 	config.Set("mirror_timeout", "1s")
 	config.Set("mirror_mode", mirrorModeFallback)

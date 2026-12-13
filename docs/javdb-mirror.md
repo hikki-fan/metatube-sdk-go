@@ -1,7 +1,6 @@
 # JavDB mirror lookup
 
-The JavDB movie provider uses the backend mirror by default. Origin JavDB
-scraping is disabled unless `mirror-fallback` is explicitly selected.
+原镜像已停服。影片和演员提供程序默认访问 JavDB 原站。以下为显式启用镜像后的兼容行为。
 
 ## Behavior
 
@@ -40,7 +39,8 @@ scraping after a mirror error.
 
 ```sh
 # Defaults shown; all optional:
-MT_MOVIE_PROVIDER_JAVDB__MIRROR_ENABLED=true
+MT_MOVIE_PROVIDER_JAVDB__MIRROR_ENABLED=false
+MT_ACTOR_PROVIDER_JAVDBACTOR__MIRROR_ENABLED=false
 MT_MOVIE_PROVIDER_JAVDB__MIRROR_BASE_URL=https://jdforrepam.com/api
 MT_MOVIE_PROVIDER_JAVDB__MIRROR_TIMEOUT=8s
 MT_MOVIE_PROVIDER_JAVDB__MIRROR_MODE=mirror-only
@@ -95,7 +95,7 @@ untracked environment.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `MT_MOVIE_PROVIDER_JAVDB__MIRROR_ENABLED` | `true` | Enable mirror lookups |
+| `MT_MOVIE_PROVIDER_JAVDB__MIRROR_ENABLED` | `false` | Enable mirror lookups |
 | `MT_MOVIE_PROVIDER_JAVDB__MIRROR_BASE_URL` | `https://jdforrepam.com/api` | Mirror API base URL |
 | `MT_MOVIE_PROVIDER_JAVDB__MIRROR_TIMEOUT` | `8s` | Per-request mirror timeout |
 | `MT_MOVIE_PROVIDER_JAVDB__MIRROR_MODE` | `mirror-only` | `mirror-fallback` opts into origin scraping |

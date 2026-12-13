@@ -52,16 +52,18 @@ func newJavDBMirrorIntegrationServer(t *testing.T) (*httptest.Server, *atomic.In
 
 func TestJavDBMirrorDefaultsAndCustomOriginOptIn(t *testing.T) {
 	jdb := New()
-	assert.True(t, jdb.mirrorEnabled)
+	assert.False(t, jdb.mirrorEnabled)
+	assert.False(t, NewActor().shouldUseMirror(actorSearchURL))
 	assert.Equal(t, defaultMirrorBaseURL, jdb.mirrorBaseURL)
 	assert.Equal(t, 8*time.Second, jdb.mirrorTimeout)
 	assert.Equal(t, mirrorModeOnly, jdb.mirrorMode)
 	assert.False(t, jdb.shouldUseMirror("http://127.0.0.1:12345/v/Fixture"))
-	assert.True(t, jdb.shouldUseMirror("https://javdb.com/v/Fixture"))
-	assert.True(t, jdb.shouldUseMirror(jdb.searchURL))
+	assert.False(t, jdb.shouldUseMirror("https://javdb.com/v/Fixture"))
+	assert.False(t, jdb.shouldUseMirror(jdb.searchURL))
 
 	server, _ := newJavDBMirrorIntegrationServer(t)
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", server.URL+"/api")
 	config.Set("mirror_timeout", "250ms")
 	require.NoError(t, jdb.SetConfig(config))
@@ -95,6 +97,7 @@ func TestJavDBMirrorOnlyDoesNotFallBackToOrigin(t *testing.T) {
 	t.Cleanup(originServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", mirrorServer.URL+"/api")
 	config.Set("mirror_timeout", "1s")
 	jdb := New()
@@ -130,6 +133,7 @@ func TestJavDBMirrorHitSkipsOriginAndCookieCloud(t *testing.T) {
 	t.Cleanup(cookieCloudServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", mirrorServer.URL+"/api")
 	config.Set("mirror_timeout", "1s")
 	config.Set("cookiecloud_host", cookieCloudServer.URL)
@@ -187,6 +191,7 @@ func TestJavDBMirrorFallbackOnEmptyMirrorSearch(t *testing.T) {
 	t.Cleanup(originServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", mirrorServer.URL+"/api")
 	config.Set("mirror_mode", mirrorModeFallback)
 	config.Set("mirror_timeout", "1s")
@@ -254,6 +259,7 @@ func TestJavDBMirrorFallbackWesternYearAlternateSearch(t *testing.T) {
 	t.Cleanup(originServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", mirrorServer.URL+"/api")
 	config.Set("mirror_mode", mirrorModeFallback)
 	config.Set("mirror_timeout", "1s")
@@ -336,6 +342,7 @@ func TestJavDBMirrorWesternYearFallbackResolvesWithoutOrigin(t *testing.T) {
 			t.Cleanup(originServer.Close)
 
 			config := envconfig.NewConfig()
+			config.Set("mirror_enabled", "true")
 			config.Set("mirror_base_url", mirrorServer.URL+"/api")
 			config.Set("mirror_mode", mode)
 			config.Set("mirror_timeout", "1s")
@@ -400,6 +407,7 @@ func TestJavDBOriginFallbackRanksWesternEquivalentFirst(t *testing.T) {
 	t.Cleanup(originServer.Close)
 
 	config := envconfig.NewConfig()
+	config.Set("mirror_enabled", "true")
 	config.Set("mirror_base_url", mirrorServer.URL+"/api")
 	config.Set("mirror_mode", mirrorModeFallback)
 	config.Set("mirror_timeout", "1s")

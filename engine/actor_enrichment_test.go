@@ -7,7 +7,42 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/metatube-community/metatube-sdk-go/model"
+	mt "github.com/metatube-community/metatube-sdk-go/provider"
 )
+
+type actorAliasSearchStub struct {
+	mt.Provider
+	results []*model.ActorSearchResult
+}
+
+func (stub actorAliasSearchStub) Name() string {
+	return javDBActorProviderName
+}
+
+func (stub actorAliasSearchStub) SearchActor(string) ([]*model.ActorSearchResult, error) {
+	return stub.results, nil
+}
+
+func TestSearchActorKeepsUniqueJavDBAlias(t *testing.T) {
+	candidate := &model.ActorSearchResult{
+		ID: "first", Provider: javDBActorProviderName, Name: "新名", Aliases: []string{"以前の芸名", "旧称"},
+	}
+	stub := actorAliasSearchStub{results: []*model.ActorSearchResult{candidate}}
+	engine := new(Engine)
+	results, err := engine.searchActor("旧称", stub, false)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Same(t, candidate, results[0])
+	assert.Equal(t, "新名", results[0].Name)
+
+	_, err = engine.searchActor("旧称別人", stub, false)
+	require.ErrorIs(t, err, mt.ErrInfoNotFound)
+	stub.results = append(stub.results, &model.ActorSearchResult{
+		ID: "second", Provider: javDBActorProviderName, Name: "別人", Aliases: []string{"旧称"},
+	})
+	_, err = engine.searchActor("旧称", stub, false)
+	require.ErrorIs(t, err, mt.ErrInfoNotFound)
+}
 
 func TestUniqueMatchingActor(t *testing.T) {
 	primaryNames := []string{"河北彩花", "河北 彩花"}
