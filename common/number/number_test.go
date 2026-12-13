@@ -220,6 +220,19 @@ func TestTrim(t *testing.T) {
 		{"GANA-1928.mp4", "GANA-1928"},
 		{"MGMJ-070", "MGMJ-070"},
 		{"MGMJ-070.mkv", "MGMJ-070"},
+		// AI mosaic-restoration suffixes (e.g. Jasna's LTX model).
+		{"ABP-030-LTX", "ABP-030"},
+		{"ABP-030-ltx", "ABP-030"},
+		{"ABP-030_LTX.mp4", "ABP-030"},
+		{"ABP-030-LTX.mkv", "ABP-030"},
+		{"ABP-030-LTX-LTX", "ABP-030"},
+		{"SSIS-329-LTX-C.mp4", "SSIS-329"},
+		{"hhd800.com@SSIS-329-LTX-4K.mp4", "SSIS-329"},
+		{"FC2-PPV-123456-LTX.mp4", "FC2-123456"},
+		{"ABP-030-BasicVSR++", "ABP-030"},
+		{"LTX-030", "LTX-030"}, // prefix must be kept.
+		{"Studio.24.01.15_LTX.mp4", "Studio.24.01.15"},
+		{"Studio.2024.01.15-BasicVSR++", "Studio.2024.01.15"},
 	} {
 		assert.Equal(t, unit.want, Trim(unit.orig), unit.orig)
 	}

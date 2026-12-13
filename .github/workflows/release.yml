@@ -1,56 +1,55 @@
-name: Publish Go Releases
-
-permissions:
-  contents: write
-
-concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+name: Release
 
 on:
   push:
     tags:
-      - '*'
+      - "*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build
+  release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@v7
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Setup Go
-        uses: actions/setup-go@v6
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          check-latest: true
-          go-version-file: 'go.mod'
-
-      - name: Cache go module
-        uses: actions/cache@v4
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+          go-version-file: go.mod
 
       - name: Run tag regression checks
-        if: startsWith(github.ref, 'refs/tags/')
-        run: go test -short ./provider/javdb ./engine ./common/number ./internal/envconfig
+        run: >-
+          go test -short ./provider/javdb ./engine ./common/number ./internal/envconfig
+          ./common/chrometransport ./common/fetch ./imageutil ./detector ./common/js ./common/rsc
 
       - name: Build
-        if: startsWith(github.ref, 'refs/tags/')
-        run: make linux-amd64.zip
+        run: |
+          make linux-amd64.zip BUILD_VERSION="${GITHUB_REF_NAME#v}"
+          mv build/metatube-server-linux-amd64.zip build/linux-amd64.zip
 
-      - name: Upload Releases
-        uses: softprops/action-gh-release@v3
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Upload release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
-          body: _Auto Released by Actions_
-          files: build/*
-          draft: false
+          files: build/linux-amd64.zip
+          fail_on_unmatched_files: true
           prerelease: false
-          repository: ${{ github.repository }}
-          token: ${{ secrets.GITHUB_TOKEN }}
+
+  docker:
+    needs: release
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ github.ref_name }}

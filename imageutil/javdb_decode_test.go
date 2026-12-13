@@ -104,7 +104,7 @@ func TestDecodeJavDBReturnsReaderErrors(t *testing.T) {
 }
 
 func TestDecodeJavDBUsesJPEGLIFallback(t *testing.T) {
-	plain, err := base64.StdEncoding.DecodeString(base64EncodedImage)
+	plain, err := base64.StdEncoding.DecodeString(unsupportedSubsamplingJPEG)
 	require.NoError(t, err)
 	encoded := encodeJavDBTestImage(plain, 0x38)
 

@@ -1,30 +1,42 @@
 package js
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 
-	"github.com/robertkrimen/otto"
+	"github.com/grafana/sobek"
 )
 
-func UnmarshalObject[T ~string | ~[]byte](jsCode T, objName string, i any) error {
-	if len(jsCode) == 0 {
-		return errors.New("empty JS code snippet")
+// Unmarshal runs code and unmarshals the JSON value of expr into v.
+func Unmarshal[T ~string | ~[]byte](code T, expr string, v any, opts ...Option) error {
+	if len(code) == 0 {
+		return errors.New("js: empty code")
 	}
 
-	vm := otto.New()
-	v, _ := vm.Run(jsCode)
+	o := options{
+		timeout: defaultTimeout,
+		vars:    map[string]any{},
+	}
+	for _, opt := range opts {
+		opt(&o)
+	}
 
-	var err error
-	if objName != "" {
-		v, err = vm.Get(objName)
-		if err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+	defer cancel()
+
+	r := NewRuntime()
+	for name, val := range o.vars {
+		if err := r.Set(ctx, name, val); err != nil {
 			return err
 		}
 	}
-	b, err := v.MarshalJSON()
-	if err != nil {
-		return err
+	runErr := r.Run(ctx, string(code))
+	if _, ok := errors.AsType[*sobek.InterruptedError](runErr); ok {
+		return runErr
 	}
-	return json.Unmarshal(b, i)
+	// expr may still be defined after a script error.
+	if err := r.Unmarshal(ctx, expr, v); err != nil {
+		return errors.Join(err, runErr)
+	}
+	return nil
 }
