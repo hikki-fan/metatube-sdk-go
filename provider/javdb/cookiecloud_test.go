@@ -1,7 +1,13 @@
 package javdb
 
 import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -171,4 +177,202 @@ func TestJavDBCookieCloudRefreshIsCached(t *testing.T) {
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("expected one CookieCloud request while cached, got %d", got)
 	}
+}
+
+func encryptCookieCloudFixedForTest(t *testing.T, plain []byte, uuid, password string) string {
+	t.Helper()
+	keyPassword := md5Hex(uuid + "-" + password)[:16]
+	block, err := aes.NewCipher([]byte(keyPassword))
+	if err != nil {
+		t.Fatalf("new AES cipher: %v", err)
+	}
+	padLen := aes.BlockSize - (len(plain) % aes.BlockSize)
+	padded := append(append([]byte(nil), plain...), bytes.Repeat([]byte{byte(padLen)}, padLen)...)
+	out := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, make([]byte, aes.BlockSize)).CryptBlocks(out, padded)
+	return base64.StdEncoding.EncodeToString(out)
+}
+
+func TestCookieFingerprintV1Vectors(t *testing.T) {
+	vectors := []struct {
+		id        string
+		inputJSON string
+		wantHash  string
+	}{
+		{
+			id:        "V1_dot_case_normalization",
+			inputJSON: `[{"domain":".JaVdB.CoM","path":"/","name":"_jdb_session","hostOnly":false,"value":"abc123","expirationDate":1999999999}]`,
+			wantHash:  "2ad884c6d06f4d8c5601ed368c557bc90839b4312824233c84303c98b90167a0",
+		},
+		{
+			id:        "V2_unordered_and_dedup",
+			inputJSON: `[{"domain":"javdb.com","path":"/v","name":"b_tok","hostOnly":true,"value":"v2"},{"domain":".javdb.com","path":"/","name":"a_tok","hostOnly":false,"value":"v1"},{"domain":".JAVDB.COM","path":"/","name":"a_tok","hostOnly":false,"value":"v1","secure":true}]`,
+			wantHash:  "9664e073acac2b1786bc520d5516b08aa8ffa792c59fcd6aaf8bba20158ac904",
+		},
+		{
+			id:        "V3_empty_path_and_omitted_hostOnly",
+			inputJSON: `[{"domain":"javdb.com","path":"","name":"sid","value":"h1"},{"domain":".javdb.com","name":"sid","value":"h2"}]`,
+			wantHash:  "8f0dfbe7a6e5e23937ae12cb32da06cc2a980a54002860581f6fc56328fed623",
+		},
+		{
+			id:        "V4_special_html_unicode_and_ignored_expiry",
+			inputJSON: `[{"domain":"javdb.com","path":"/","name":"u_cookie","hostOnly":true,"value":"a<b&c>d=\"中文\"\u2028x","expirationDate":1,"httpOnly":true,"sameSite":"lax"}]`,
+			wantHash:  "aa6f649e25af60e0282a0a0cfde761d308aad8ad7370a651dc6fa0270da90494",
+		},
+		{
+			id:        "V5_same_name_diff_path",
+			inputJSON: `[{"domain":"javdb.com","path":"/users","name":"tok","hostOnly":true,"value":"sub_val"},{"domain":"javdb.com","path":"/","name":"tok","hostOnly":true,"value":"root_val"}]`,
+			wantHash:  "063b92572828c55dd49cf6813c1496db027c127505e18524a29b398434714821",
+		},
+	}
+
+	for _, tc := range vectors {
+		t.Run(tc.id, func(t *testing.T) {
+			var entries []cookieCloudCookie
+			if err := json.Unmarshal([]byte(tc.inputJSON), &entries); err != nil {
+				t.Fatalf("unmarshal vector JSON: %v", err)
+			}
+			got, err := CookieFingerprintV1FromList(entries, "https://javdb.com")
+			if err != nil {
+				t.Fatalf("CookieFingerprintV1FromList(%s) error: %v", tc.id, err)
+			}
+			if got != tc.wantHash {
+				t.Fatalf("%s mismatch:\ngot:  %s\nwant: %s", tc.id, got, tc.wantHash)
+			}
+		})
+	}
+}
+
+func TestCookieFingerprintV1RejectsConflictAndPreservesWhitespace(t *testing.T) {
+	hostTrue := true
+	_, err := CookieFingerprintV1FromList([]cookieCloudCookie{
+		{Domain: "javdb.com", Path: "/", Name: "sid", HostOnly: &hostTrue, Value: "v1"},
+		{Domain: "JAVDB.COM", Path: "/", Name: "sid", HostOnly: &hostTrue, Value: "v2"},
+	}, "https://javdb.com")
+	if !errors.Is(err, ErrCookieCloudFingerprintConflict) {
+		t.Fatalf("expected ErrCookieCloudFingerprintConflict, got %v", err)
+	}
+
+	// 禁止 Trim value：带空格的值与去空格的值应产生不同指纹。
+	fpA, err := CookieFingerprintV1FromList([]cookieCloudCookie{
+		{Domain: "javdb.com", Path: "/", Name: "sid", Value: " val "},
+	}, "https://javdb.com")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fpB, err := CookieFingerprintV1FromList([]cookieCloudCookie{
+		{Domain: "javdb.com", Path: "/", Name: "sid", Value: "val"},
+	}, "https://javdb.com")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if fpA == fpB {
+		t.Fatalf("expected whitespace in cookie value to affect fingerprint")
+	}
+
+	// 非当前原站（如子域或其它镜像站）应被忽略。
+	_, err = CookieFingerprintV1FromList([]cookieCloudCookie{
+		{Domain: "img.javdb.com", Path: "/", Name: "sid", Value: "v1"},
+		{Domain: "javdb522.com", Path: "/", Name: "sid", Value: "v2"},
+	}, "https://javdb.com")
+	if !errors.Is(err, ErrCookieCloudOwnershipInvalid) {
+		t.Fatalf("expected ErrCookieCloudOwnershipInvalid for foreign domain, got %v", err)
+	}
+}
+
+func TestCookieCloudFetchSnapshotClassification(t *testing.T) {
+	const (
+		testUUID = "secret-uuid-123456"
+		testPass = "secret-pass-654321"
+	)
+
+	makeServer := func(handler http.HandlerFunc) *cookieCloudClient {
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		return &cookieCloudClient{
+			host:       srv.URL,
+			uuid:       testUUID,
+			password:   testPass,
+			httpClient: srv.Client(),
+		}
+	}
+
+	t.Run("unavailable_and_sanitized_error", func(t *testing.T) {
+		client := makeServer(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusBadGateway)
+		})
+		_, err := client.fetchSnapshot(context.Background(), "https://javdb.com")
+		if !errors.Is(err, ErrCookieCloudUnavailable) {
+			t.Fatalf("expected ErrCookieCloudUnavailable, got %v", err)
+		}
+		if strings.Contains(err.Error(), testUUID) || strings.Contains(err.Error(), testPass) {
+			t.Fatalf("error leaked sensitive credentials: %v", err)
+		}
+	})
+
+	t.Run("decrypt_failed", func(t *testing.T) {
+		client := makeServer(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(cookieCloudResponse{
+				Encrypted:  encryptCookieCloudFixedForTest(t, []byte(`{"cookie_data":{}}`), testUUID, "wrong-pass"),
+				CryptoType: "aes-128-cbc-fixed",
+			})
+		})
+		_, err := client.fetchSnapshot(context.Background(), "https://javdb.com")
+		if !errors.Is(err, ErrCookieCloudDecryptFailed) {
+			t.Fatalf("expected ErrCookieCloudDecryptFailed, got %v", err)
+		}
+	})
+
+	t.Run("ownership_invalid_marker", func(t *testing.T) {
+		plain := []byte(`{"autofilm":"wrong-marker","cookie_data":{"javdb.com":[{"domain":".javdb.com","path":"/","name":"_jdb_session","value":"abc","expirationDate":1999999999}]}}`)
+		client := makeServer(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(cookieCloudResponse{
+				Encrypted:  encryptCookieCloudFixedForTest(t, plain, testUUID, testPass),
+				CryptoType: "aes-128-cbc-fixed",
+			})
+		})
+		_, err := client.fetchSnapshot(context.Background(), "https://javdb.com")
+		if !errors.Is(err, ErrCookieCloudOwnershipInvalid) {
+			t.Fatalf("expected ErrCookieCloudOwnershipInvalid, got %v", err)
+		}
+	})
+
+	t.Run("ownership_invalid_domain_mismatch", func(t *testing.T) {
+		plain := []byte(`{"autofilm":"javdb-origin-v1","cookie_data":{"javdb522.com":[{"domain":".javdb522.com","path":"/","name":"_jdb_session","value":"abc","expirationDate":1999999999}]}}`)
+		client := makeServer(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(cookieCloudResponse{
+				Encrypted:  encryptCookieCloudFixedForTest(t, plain, testUUID, testPass),
+				CryptoType: "aes-128-cbc-fixed",
+			})
+		})
+		_, err := client.fetchSnapshot(context.Background(), "https://javdb.com")
+		if !errors.Is(err, ErrCookieCloudOwnershipInvalid) {
+			t.Fatalf("expected ErrCookieCloudOwnershipInvalid, got %v", err)
+		}
+	})
+
+	t.Run("dedicated_all_expired_preserves_fingerprint", func(t *testing.T) {
+		plain := []byte(`{"autofilm":"javdb-origin-v1","cookie_data":{".javdb.com":[{"domain":".JaVdB.CoM","path":"/","name":"_jdb_session","hostOnly":false,"value":"abc123","expirationDate":1}]}}`)
+		client := makeServer(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(cookieCloudResponse{
+				Encrypted:  encryptCookieCloudFixedForTest(t, plain, testUUID, testPass),
+				CryptoType: "aes-128-cbc-fixed",
+			})
+		})
+		snap, err := client.fetchSnapshot(context.Background(), "https://javdb.com")
+		if !errors.Is(err, ErrCookieCloudCookiesExpired) {
+			t.Fatalf("expected ErrCookieCloudCookiesExpired, got %v", err)
+		}
+		if snap == nil || !snap.Dedicated || !snap.AllExpired {
+			t.Fatalf("expected dedicated all-expired snapshot, got %#v", snap)
+		}
+		const wantV1 = "2ad884c6d06f4d8c5601ed368c557bc90839b4312824233c84303c98b90167a0"
+		if snap.Fingerprint != wantV1 {
+			t.Fatalf("expected pre-expiry fingerprint %s, got %s", wantV1, snap.Fingerprint)
+		}
+	})
 }

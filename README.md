@@ -64,7 +64,22 @@ Credentials stay in memory and are never logged or persisted by the SDK.
 
 ### JavDB 原站与 AutoFilm 会话
 
-影片与演员提供程序默认使用 JavDB 原站。旧镜像已停服。使用 AutoFilm 自动登录时，两组提供程序的 CookieCloud 设置应指向 AutoFilm 的独立导出记录。浏览器共享记录保留给原有读取方。MetaTube 按需读取登录会话，影片提供程序遇到登录跳转或 HTTP 403 时可刷新会话并重试一次。
+影片（`JavDB`）与演员（`JavDBActor`）提供程序默认使用 JavDB 原站，并共享同一个会话协调器。旧镜像已停服。使用 AutoFilm 自动登录时，两组提供程序的 CookieCloud 设置应指向 AutoFilm 的同一份独立导出记录（相同 Host、UUID、Password 与原站 `BASE_URL`）。浏览器共享记录保留给原有读取方。未启用远程联动时，影片与演员提供程序在遇到原站登录跳转或普通 HTTP 403 时，均可按需强刷 CookieCloud 并重试一次。
+
+如需开启与 AutoFilm 的会话失效自动联动重登续刮，可额外配置以下 5 个进程级环境变量：
+
+```sh
+MT_JAVDB_AUTOFILM_BASE_URL=http://192.168.50.100:7070
+MT_JAVDB_AUTOFILM_REFRESH_TOKEN=<32-to-128-url-safe-refresh-token>
+MT_JAVDB_CALLBACK_TOKEN=<32-to-128-url-safe-callback-token>
+# Optional:
+MT_JAVDB_RECOVERY_WAIT=75s
+MT_JAVDB_RECOVERY_BUDGET=92s
+```
+
+- `MT_JAVDB_AUTOFILM_BASE_URL` 仅接受 `http://` 或 `https://` 根地址（禁止 userinfo、query、fragment 及非根路径），内部通知客户端禁用环境代理与重定向。
+- `MT_JAVDB_AUTOFILM_REFRESH_TOKEN` 与 `MT_JAVDB_CALLBACK_TOKEN` 均须为 32～128 位 URL 安全字符且**互不相同**；前者用于调用 AutoFilm 刷新接口，后者用于独立鉴权 MetaTube 内部回调接口 `POST /v1/internal/javdb/session-refreshed`（独立于普通 API `-token` 鉴权）。
+- 上述 URL 与双向令牌均为空时静默关闭远程联动；若配置不完整、非法或电影/演员 CookieCloud 绑定不一致，服务仅输出脱敏配置错误并降级关闭远程联动，不会阻断启动。
 
 同机部署可让两组 `COOKIECLOUD_HOST` 使用容器能直连的内网地址。使用环境代理时，把这个主机名或 IP 加入 `NO_PROXY` 和 `no_proxy`，保留原有条目。重建前核对 Compose 实际渲染结果，避免启动终端的代理变量覆盖项目配置。
 

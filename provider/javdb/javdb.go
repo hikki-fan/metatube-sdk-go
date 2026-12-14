@@ -1,6 +1,7 @@
 package javdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -35,6 +36,7 @@ var (
 	_ provider.Fetcher                    = (*JavDB)(nil)
 	_ provider.ProxySetter                = (*JavDB)(nil)
 	_ provider.RequestTimeoutSetter       = (*JavDB)(nil)
+	_ SessionTarget                       = (*JavDB)(nil)
 )
 
 const (
@@ -186,22 +188,30 @@ type JavDB struct {
 	*fetch.Fetcher
 	*scraper.Scraper
 
-	movieURL  string
-	searchURL string
+	originBaseURL string
+	movieURL      string
+	searchURL     string
 
 	westernLimiterMu     sync.Mutex
 	westernSearchLimiter *WesternSearchLimiter
 
-	cookieCloudMu          sync.Mutex
-	cookieCloud            *cookieCloudClient
-	cookieCloudProxy       string
-	cookieCloudHTTPClient  *http.Client
-	cookieCloudTimeout     time.Duration
-	cookieCloudLastAttempt time.Time
-	cookieCloudLastSuccess time.Time
-	cookieCloudLastFailure time.Time
-	cookieCloudLoaded      bool
-	cookieCloudLastError   error
+	cookieCloudMu                 sync.Mutex
+	cookieCloud                   *cookieCloudClient
+	cookieCloudProxy              string
+	cookieCloudHTTPClient         *http.Client
+	cookieCloudTimeout            time.Duration
+	cookieCloudLastAttempt        time.Time
+	cookieCloudLastSuccess        time.Time
+	cookieCloudLastFailure        time.Time
+	cookieCloudLoaded             bool
+	cookieCloudLastError          error
+	cookieCloudFingerprint        string
+	cookieCloudDedicated          bool
+	cookieCloudExpiredFingerprint string
+
+	sessionCoordinatorMu sync.RWMutex
+	sessionCoordinator   *SessionCoordinator
+	managedCookies       managedCookieJarState
 
 	mirrorMu         sync.Mutex
 	mirrorEnabled    bool
@@ -223,9 +233,10 @@ type JavDB struct {
 
 func New() *JavDB {
 	fetchCfg := &fetch.Config{
-		UserAgent: defaultJavDBUserAgent,
-		Referer:   baseURL,
-		Headers:   javDBImageHeaders(baseURL),
+		UserAgent:     defaultJavDBUserAgent,
+		Referer:       baseURL,
+		Headers:       javDBImageHeaders(baseURL),
+		EnableCookies: true,
 	}
 	scraperOpts := []scraper.Option{
 		scraper.WithUserAgent(defaultJavDBUserAgent),
@@ -249,6 +260,7 @@ func New() *JavDB {
 			DefaultWesternSearchMinInterval,
 			DefaultWesternSearchMaxInterval,
 		),
+		originBaseURL:      baseURL,
 		movieURL:           movieURL,
 		searchURL:          searchURL,
 		mirrorEnabled:      defaultMirrorEnabled,
@@ -390,6 +402,75 @@ func (jdb *JavDB) SetRequestTimeout(timeout time.Duration) {
 	jdb.cookieCloudMu.Unlock()
 }
 
+// SetSessionCoordinator 绑定共享会话协调器；若协调器非空，同时将其注册为同步目标。
+func (jdb *JavDB) SetSessionCoordinator(c *SessionCoordinator) {
+	jdb.sessionCoordinatorMu.Lock()
+	jdb.sessionCoordinator = c
+	jdb.sessionCoordinatorMu.Unlock()
+	if c != nil {
+		if err := c.Register(jdb); err != nil {
+			log.Printf("JavDB session coordinator register warning: %v", err)
+		}
+	}
+}
+
+func (jdb *JavDB) getSessionCoordinator() *SessionCoordinator {
+	jdb.sessionCoordinatorMu.RLock()
+	defer jdb.sessionCoordinatorMu.RUnlock()
+	return jdb.sessionCoordinator
+}
+
+// CookieCloudBinding 实现 SessionTarget，返回当前标准化的 CookieCloud 与原站绑定信息。
+func (jdb *JavDB) CookieCloudBinding() (CookieCloudBinding, bool) {
+	jdb.cookieCloudMu.Lock()
+	defer jdb.cookieCloudMu.Unlock()
+	if jdb.cookieCloud == nil {
+		return CookieCloudBinding{}, false
+	}
+	origin := jdb.originBaseURL
+	if origin == "" {
+		origin = baseURL
+	}
+	normalizedOrigin, err := normalizeOriginURL(origin)
+	if err != nil {
+		normalizedOrigin = "https://javdb.com"
+	}
+	return CookieCloudBinding{
+		Host:            jdb.cookieCloud.host,
+		UUID:            jdb.cookieCloud.uuid,
+		Password:        jdb.cookieCloud.password,
+		Origin:          normalizedOrigin,
+		RefreshInterval: jdb.cookieCloud.refreshInterval,
+		HTTPClient:      jdb.cookieCloudHTTPClientLocked(),
+	}, true
+}
+
+// ApplySessionSnapshot 实现 SessionTarget，将验证后的 Cookie 快照同步写入 Scraper 与 Fetcher Jar，
+// 并对上次存在而本次消失的受管 Cookie 写入过期删除条目。
+func (jdb *JavDB) ApplySessionSnapshot(snapshot SessionSnapshot) error {
+	if err := jdb.managedCookies.ApplySnapshot(jdb.SetCookies, snapshot); err != nil {
+		return err
+	}
+	jdb.cookieCloudMu.Lock()
+	jdb.cookieCloudLoaded = true
+	jdb.cookieCloudLastSuccess = snapshot.FetchedAt
+	if jdb.cookieCloudLastSuccess.IsZero() {
+		jdb.cookieCloudLastSuccess = time.Now()
+	}
+	jdb.cookieCloudLastFailure = time.Time{}
+	jdb.cookieCloudLastError = nil
+	jdb.cookieCloudFingerprint = snapshot.Fingerprint
+	jdb.cookieCloudDedicated = snapshot.Dedicated
+	jdb.cookieCloudExpiredFingerprint = ""
+	jdb.cookieCloudMu.Unlock()
+	return nil
+}
+
+// SessionGeneration 实现 SessionTarget，返回当前已应用的本地会话代次。
+func (jdb *JavDB) SessionGeneration() uint64 {
+	return jdb.managedCookies.Generation()
+}
+
 // SetCookies applies a synchronized session to both page scraping and resource
 // fetching. The explicit method also resolves the two embedded helper methods
 // with the same name for callers that need to add cookies manually.
@@ -498,6 +579,9 @@ func (jdb *JavDB) SetConfig(config provider.Config) error {
 		if err != nil {
 			return err
 		}
+		jdb.cookieCloudMu.Lock()
+		jdb.originBaseURL = base
+		jdb.cookieCloudMu.Unlock()
 		jdb.movieURL = base + "v/%s"
 		jdb.searchURL = base + "search?f=all&q=%s"
 		jdb.Scraper.SetHeaders(javDBDocumentHeaders(base))
@@ -544,7 +628,17 @@ func (jdb *JavDB) SetConfig(config provider.Config) error {
 	jdb.cookieCloudLoaded = false
 	jdb.cookieCloudLastError = nil
 	jdb.cookieCloudHTTPClient = nil
+	jdb.cookieCloudFingerprint = ""
+	jdb.cookieCloudDedicated = false
+	jdb.cookieCloudExpiredFingerprint = ""
 	jdb.cookieCloudMu.Unlock()
+	jdb.managedCookies.Reset()
+
+	if coord := jdb.getSessionCoordinator(); coord != nil {
+		if err := coord.Register(jdb); err != nil {
+			log.Printf("JavDB session coordinator re-register warning: %v", err)
+		}
+	}
 	return nil
 }
 
@@ -587,43 +681,80 @@ func (jdb *JavDB) cookieCloudHTTPClientLocked() *http.Client {
 	return jdb.cookieCloudHTTPClient
 }
 
-func (jdb *JavDB) refreshCookieCloudLocked(now time.Time, force bool) error {
+func (jdb *JavDB) refreshCookieCloudLocked(ctx context.Context, now time.Time, force bool) (*cookieCloudRefreshResult, error) {
 	jdb.cookieCloudLastAttempt = now
 	jdb.cookieCloud.httpClient = jdb.cookieCloudHTTPClientLocked()
-	cookies, err := jdb.cookieCloud.fetchCookies()
+	origin := jdb.originBaseURL
+	if origin == "" {
+		origin = baseURL
+	}
+	snapshot, err := jdb.cookieCloud.fetchSnapshot(ctx, origin)
 	if err != nil {
 		err = jdb.recordCookieCloudRefreshFailure(err)
+		if errors.Is(err, ErrCookieCloudCookiesExpired) && snapshot != nil && snapshot.Fingerprint != "" {
+			jdb.cookieCloudExpiredFingerprint = snapshot.Fingerprint
+			return &cookieCloudRefreshResult{
+				Generation:         jdb.managedCookies.Generation(),
+				Dedicated:          true,
+				ExpiredFingerprint: snapshot.Fingerprint,
+			}, err
+		}
 		if !force && jdb.cookieCloudLoaded {
-			return nil
+			return &cookieCloudRefreshResult{
+				Generation:     jdb.managedCookies.Generation(),
+				Fingerprint:    jdb.cookieCloudFingerprint,
+				Dedicated:      jdb.cookieCloudDedicated,
+				ReusedExisting: true,
+			}, nil
 		}
-		return err
+		return nil, err
 	}
-	if len(cookies) == 0 {
-		err = jdb.recordCookieCloudRefreshFailure(fmt.Errorf("CookieCloud contains no JavDB cookies"))
+	if snapshot == nil || len(snapshot.Cookies) == 0 {
+		err = jdb.recordCookieCloudRefreshFailure(fmt.Errorf("%w: CookieCloud contains no JavDB cookies", ErrCookieCloudUnavailable))
 		if !force && jdb.cookieCloudLoaded {
-			return nil
+			return &cookieCloudRefreshResult{
+				Generation:     jdb.managedCookies.Generation(),
+				Fingerprint:    jdb.cookieCloudFingerprint,
+				Dedicated:      jdb.cookieCloudDedicated,
+				ReusedExisting: true,
+			}, nil
 		}
-		return err
+		return nil, err
 	}
-	for _, cookie := range cookies {
-		domain := strings.TrimPrefix(strings.ToLower(cookie.Domain), ".")
-		if domain == "" {
-			domain = "javdb.com"
+	nextGen := jdb.managedCookies.Generation() + 1
+	sessionSnap := SessionSnapshot{
+		Origin:      snapshot.Origin,
+		Fingerprint: snapshot.Fingerprint,
+		Generation:  nextGen,
+		Dedicated:   snapshot.Dedicated,
+		Cookies:     snapshot.Cookies,
+		HostOnly:    snapshot.HostOnly,
+		FetchedAt:   now,
+	}
+	if err = jdb.managedCookies.ApplySnapshot(jdb.SetCookies, sessionSnap); err != nil {
+		err = jdb.recordCookieCloudRefreshFailure(fmt.Errorf("apply CookieCloud cookies: %w", err))
+		if !force && jdb.cookieCloudLoaded {
+			return &cookieCloudRefreshResult{
+				Generation:     jdb.managedCookies.Generation(),
+				Fingerprint:    jdb.cookieCloudFingerprint,
+				Dedicated:      jdb.cookieCloudDedicated,
+				ReusedExisting: true,
+			}, nil
 		}
-		cookieURL := "https://" + domain + "/"
-		if err = jdb.SetCookies(cookieURL, []*http.Cookie{cookie}); err != nil {
-			err = jdb.recordCookieCloudRefreshFailure(fmt.Errorf("apply CookieCloud cookies: %w", err))
-			if !force && jdb.cookieCloudLoaded {
-				return nil
-			}
-			return err
-		}
+		return nil, err
 	}
 	jdb.cookieCloudLoaded = true
 	jdb.cookieCloudLastSuccess = now
 	jdb.cookieCloudLastFailure = time.Time{}
 	jdb.cookieCloudLastError = nil
-	return nil
+	jdb.cookieCloudFingerprint = snapshot.Fingerprint
+	jdb.cookieCloudDedicated = snapshot.Dedicated
+	jdb.cookieCloudExpiredFingerprint = ""
+	return &cookieCloudRefreshResult{
+		Generation:  jdb.managedCookies.Generation(),
+		Fingerprint: snapshot.Fingerprint,
+		Dedicated:   snapshot.Dedicated,
+	}, nil
 }
 
 func (jdb *JavDB) recordCookieCloudRefreshFailure(err error) error {
@@ -636,22 +767,48 @@ func (jdb *JavDB) recordCookieCloudRefreshFailure(err error) error {
 // previously loaded session is retained when a later refresh temporarily
 // fails, avoiding an unnecessary fallback to anonymous JavDB requests.
 func (jdb *JavDB) ensureCookieCloudCookies() error {
+	if coord := jdb.getSessionCoordinator(); coord != nil {
+		_, err := coord.ensureCookieCloudCookies(context.Background())
+		return err
+	}
+	_, err := jdb.ensureLocalCookieCloud(context.Background())
+	return err
+}
+
+func (jdb *JavDB) ensureLocalCookieCloud(ctx context.Context) (*cookieCloudRefreshResult, error) {
 	jdb.cookieCloudMu.Lock()
 	defer jdb.cookieCloudMu.Unlock()
 	if jdb.cookieCloud == nil {
-		return nil
+		return &cookieCloudRefreshResult{}, nil
 	}
 	now := time.Now()
 	if jdb.cookieCloudLoaded && now.Sub(jdb.cookieCloudLastSuccess) < jdb.cookieCloud.refreshInterval {
-		return nil
+		return &cookieCloudRefreshResult{
+			Generation:     jdb.managedCookies.Generation(),
+			Fingerprint:    jdb.cookieCloudFingerprint,
+			Dedicated:      jdb.cookieCloudDedicated,
+			ReusedExisting: true,
+		}, nil
 	}
 	if !jdb.cookieCloudLastAttempt.IsZero() && now.Sub(jdb.cookieCloudLastAttempt) < time.Minute {
 		if jdb.cookieCloudLoaded {
-			return nil
+			return &cookieCloudRefreshResult{
+				Generation:     jdb.managedCookies.Generation(),
+				Fingerprint:    jdb.cookieCloudFingerprint,
+				Dedicated:      jdb.cookieCloudDedicated,
+				ReusedExisting: true,
+			}, nil
 		}
-		return jdb.cookieCloudLastError
+		if errors.Is(jdb.cookieCloudLastError, ErrCookieCloudCookiesExpired) {
+			return &cookieCloudRefreshResult{
+				Generation:         jdb.managedCookies.Generation(),
+				Dedicated:          true,
+				ExpiredFingerprint: jdb.cookieCloudExpiredFingerprint,
+			}, jdb.cookieCloudLastError
+		}
+		return nil, jdb.cookieCloudLastError
 	}
-	return jdb.refreshCookieCloudLocked(now, false)
+	return jdb.refreshCookieCloudLocked(ctx, now, false)
 }
 
 func (jdb *JavDB) isCookieCloudConfigured() bool {
@@ -661,35 +818,46 @@ func (jdb *JavDB) isCookieCloudConfigured() bool {
 }
 
 func (jdb *JavDB) forceCookieCloudRefresh(attemptStart time.Time) error {
+	if coord := jdb.getSessionCoordinator(); coord != nil {
+		_, err := coord.forceCookieCloudRefresh(context.Background(), cookieCloudRefreshOpts{
+			attemptStart:   attemptStart,
+			bypassCooldown: false,
+		})
+		return err
+	}
+	_, err := jdb.forceLocalCookieCloud(context.Background(), attemptStart)
+	return err
+}
+
+func (jdb *JavDB) forceLocalCookieCloud(ctx context.Context, attemptStart time.Time) (*cookieCloudRefreshResult, error) {
 	jdb.cookieCloudMu.Lock()
 	defer jdb.cookieCloudMu.Unlock()
 	if jdb.cookieCloud == nil {
-		return errors.New("CookieCloud is not configured")
+		return nil, errors.New("CookieCloud is not configured")
 	}
 	if !attemptStart.IsZero() && jdb.cookieCloudLastSuccess.After(attemptStart) {
-		return nil
+		return &cookieCloudRefreshResult{
+			Generation:     jdb.managedCookies.Generation(),
+			Fingerprint:    jdb.cookieCloudFingerprint,
+			Dedicated:      jdb.cookieCloudDedicated,
+			ReusedExisting: true,
+		}, nil
 	}
 	if !jdb.cookieCloudLastFailure.IsZero() &&
 		((!attemptStart.IsZero() && jdb.cookieCloudLastFailure.After(attemptStart)) || time.Since(jdb.cookieCloudLastFailure) < 5*time.Second) {
 		if jdb.cookieCloudLastError != nil {
-			return jdb.cookieCloudLastError
+			if errors.Is(jdb.cookieCloudLastError, ErrCookieCloudCookiesExpired) {
+				return &cookieCloudRefreshResult{
+					Generation:         jdb.managedCookies.Generation(),
+					Dedicated:          true,
+					ExpiredFingerprint: jdb.cookieCloudExpiredFingerprint,
+				}, jdb.cookieCloudLastError
+			}
+			return nil, jdb.cookieCloudLastError
 		}
-		return errors.New("CookieCloud refresh recently failed")
+		return nil, errors.New("CookieCloud refresh recently failed")
 	}
-	return jdb.refreshCookieCloudLocked(time.Now(), true)
-}
-
-func isForbidden(statusCode int, err error) bool {
-	if statusCode == http.StatusForbidden {
-		return true
-	}
-	if err != nil {
-		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "403") || strings.Contains(msg, "forbidden") {
-			return true
-		}
-	}
-	return false
+	return jdb.refreshCookieCloudLocked(ctx, time.Now(), true)
 }
 
 func isJavDBLoginURL(rawURL string) bool {
@@ -762,33 +930,7 @@ func containsJavDBLoginForm(node *html.Node) bool {
 }
 
 func isJavDBLoginResponse(response *colly.Response) bool {
-	if response == nil {
-		return false
-	}
-	if response.Headers != nil && response.StatusCode >= 300 && response.StatusCode < 400 {
-		location := response.Headers.Get("Location")
-		if location != "" {
-			if response.Request != nil && response.Request.URL != nil {
-				if parsedLocation, err := response.Request.URL.Parse(location); err == nil {
-					location = parsedLocation.String()
-				}
-			}
-			if isJavDBLoginURL(location) {
-				return true
-			}
-		}
-	}
-	if response.Request != nil && response.Request.URL != nil && isJavDBLoginURL(response.Request.URL.String()) {
-		return true
-	}
-	if len(response.Body) == 0 {
-		return false
-	}
-	document, err := html.Parse(strings.NewReader(string(response.Body)))
-	if err != nil || hasJavDBMovieContent(document) {
-		return false
-	}
-	return containsJavDBLoginForm(document)
+	return inspectJavDBResponse(response, hasJavDBMovieContent).Kind == javDBFailureLoginRequired
 }
 
 func hasJavDBMovieContent(document *html.Node) bool {
@@ -800,40 +942,6 @@ func hasJavDBMovieContent(document *html.Node) bool {
 		return true
 	}
 	return len(htmlquery.Find(document, `//div[contains(@class,"movie-list")]//div[contains(@class,"item")]/a[contains(@class,"box")]`)) > 0
-}
-
-func javDBRequestError(statusCode int, err error) error {
-	if err != nil {
-		return err
-	}
-	if statusCode == http.StatusForbidden {
-		return errors.New(http.StatusText(http.StatusForbidden))
-	}
-	return nil
-}
-
-func isSessionRecoveryError(statusCode int, err error) bool {
-	return isForbidden(statusCode, err) || errors.Is(err, ErrLoginRequired)
-}
-
-func (jdb *JavDB) refreshSessionAfterFailure(attemptStart time.Time, attemptErr error) (bool, error) {
-	if !jdb.isCookieCloudConfigured() {
-		return false, attemptErr
-	}
-	reason := "403 response"
-	if errors.Is(attemptErr, ErrLoginRequired) {
-		reason = "login page"
-	}
-	log.Printf("JavDB origin returned a %s; refreshing CookieCloud session", reason)
-	if err := jdb.forceCookieCloudRefresh(attemptStart); err != nil {
-		log.Printf("JavDB CookieCloud session refresh failed; returning the origin error")
-		if attemptErr != nil {
-			return false, fmt.Errorf("%w (CookieCloud refresh failed: %v)", attemptErr, err)
-		}
-		return false, err
-	}
-	log.Printf("JavDB CookieCloud session refreshed; retrying the origin once")
-	return true, nil
 }
 
 // JavDB uses a case-sensitive opaque ID in /v/<id> URLs.
@@ -861,16 +969,17 @@ func (jdb *JavDB) GetMovieInfoByID(id string) (*model.MovieInfo, error) {
 }
 
 func (jdb *JavDB) getMovieInfoByURL(rawURL string) (*model.MovieInfo, int, error) {
-	return jdb.getMovieInfoByURLWithFinalURL(rawURL, nil)
+	info, out := jdb.getMovieInfoByURLWithFinalURLContext(context.Background(), rawURL, nil)
+	return info, out.StatusCode, out.Err
 }
 
-func (jdb *JavDB) getMovieInfoByURLWithFinalURL(rawURL string, finalURL *string) (*model.MovieInfo, int, error) {
+func (jdb *JavDB) getMovieInfoByURLWithFinalURLContext(ctx context.Context, rawURL string, finalURL *string) (*model.MovieInfo, javDBAttemptOutcome) {
 	if finalURL != nil {
 		*finalURL = ""
 	}
 	id, err := jdb.ParseMovieIDFromURL(rawURL)
 	if err != nil {
-		return nil, 0, err
+		return nil, javDBAttemptOutcome{Err: err}
 	}
 
 	info := &model.MovieInfo{
@@ -883,21 +992,24 @@ func (jdb *JavDB) getMovieInfoByURLWithFinalURL(rawURL string, finalURL *string)
 	}
 
 	c := jdb.ClonedCollector()
+	// 严禁在克隆 Collector 上调用 SetRequestTimeout（colly v2.3.0 共享 backend，会导致并发竞争）。
+	// 统一通过请求级 Collector.Context 控制超时与取消。
+	if ctx != nil {
+		c.Context = ctx
+	}
 
-	var statusCode int
-	var loginRequired bool
+	var inspection javDBResponseInspection
 	c.OnResponse(func(r *colly.Response) {
 		if finalURL != nil && r != nil && r.Request != nil && r.Request.URL != nil {
 			*finalURL = r.Request.URL.String()
 		}
-		if isJavDBLoginResponse(r) {
-			loginRequired = true
-		}
+		inspection = mergeJavDBInspection(inspection, inspectJavDBResponse(r, hasJavDBMovieContent))
 	})
 	c.OnError(func(r *colly.Response, err error) {
-		if r != nil {
-			statusCode = r.StatusCode
+		if finalURL != nil && r != nil && r.Request != nil && r.Request.URL != nil {
+			*finalURL = r.Request.URL.String()
 		}
+		inspection = mergeJavDBInspection(inspection, inspectJavDBResponse(r, hasJavDBMovieContent))
 	})
 
 	c.OnXML(`//div[contains(@class,"video-detail")]//h2[contains(@class,"title")]`, func(e *colly.XMLElement) {
@@ -963,18 +1075,27 @@ func (jdb *JavDB) getMovieInfoByURLWithFinalURL(rawURL string, finalURL *string)
 	})
 
 	err = c.Visit(info.Homepage)
-	if loginRequired {
-		return nil, statusCode, ErrLoginRequired
+	outcome := classifyJavDBAttemptError(inspection, err)
+	if outcome.Kind != javDBFailureNone || outcome.Err != nil {
+		return nil, outcome
 	}
-	if err != nil {
-		return nil, statusCode, err
-	}
-	return info, statusCode, nil
+	return info, outcome
 }
 
 func (jdb *JavDB) GetMovieInfoByURL(rawURL string) (*model.MovieInfo, error) {
+	return jdb.GetMovieInfoByURLContext(context.Background(), rawURL)
+}
+
+// GetMovieInfoByURLContext 带上下文与总预算上限获取影片详情，并接入共享会话恢复。
+func (jdb *JavDB) GetMovieInfoByURLContext(ctx context.Context, rawURL string) (*model.MovieInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	id, err := jdb.ParseMovieIDFromURL(rawURL)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if jdb.shouldUseMirror(rawURL) {
@@ -1002,41 +1123,24 @@ func (jdb *JavDB) GetMovieInfoByURL(rawURL string) (*model.MovieInfo, error) {
 		}
 		log.Printf("JavDB mirror detail lookup missed; using origin")
 	}
-	return jdb.getMovieInfoByURLWithRecovery(rawURL)
+	return jdb.getMovieInfoByURLWithRecoveryAndFinalURLContext(ctx, rawURL, nil)
 }
 
 func (jdb *JavDB) getMovieInfoByURLWithRecovery(rawURL string) (*model.MovieInfo, error) {
-	return jdb.getMovieInfoByURLWithRecoveryAndFinalURL(rawURL, nil)
+	return jdb.getMovieInfoByURLWithRecoveryAndFinalURLContext(context.Background(), rawURL, nil)
 }
 
 func (jdb *JavDB) getMovieInfoByURLWithRecoveryAndFinalURL(rawURL string, finalURL *string) (*model.MovieInfo, error) {
+	return jdb.getMovieInfoByURLWithRecoveryAndFinalURLContext(context.Background(), rawURL, finalURL)
+}
+
+func (jdb *JavDB) getMovieInfoByURLWithRecoveryAndFinalURLContext(ctx context.Context, rawURL string, finalURL *string) (*model.MovieInfo, error) {
 	if finalURL != nil {
 		*finalURL = ""
 	}
-	if err := jdb.ensureCookieCloudCookies(); err != nil {
-		return nil, err
-	}
-	attemptStart := time.Now()
-	info, statusCode, err := jdb.getMovieInfoByURLWithFinalURL(rawURL, finalURL)
-	firstErr := javDBRequestError(statusCode, err)
-	if isSessionRecoveryError(statusCode, firstErr) {
-		refreshed, refreshErr := jdb.refreshSessionAfterFailure(attemptStart, firstErr)
-		if refreshErr != nil {
-			return nil, refreshErr
-		}
-		if refreshed {
-			infoRetry, statusCodeRetry, retryErr := jdb.getMovieInfoByURLWithFinalURL(rawURL, finalURL)
-			retryErr = javDBRequestError(statusCodeRetry, retryErr)
-			if retryErr != nil {
-				return nil, retryErr
-			}
-			return infoRetry, nil
-		}
-	}
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return info, nil
+	return executeJavDBWithRecovery(ctx, jdb.getSessionCoordinator(), jdb, func(attemptCtx context.Context) (*model.MovieInfo, javDBAttemptOutcome) {
+		return jdb.getMovieInfoByURLWithFinalURLContext(attemptCtx, rawURL, finalURL)
+	})
 }
 
 func (jdb *JavDB) NormalizeMovieKeyword(keyword string) string {
@@ -1044,20 +1148,23 @@ func (jdb *JavDB) NormalizeMovieKeyword(keyword string) string {
 }
 
 func (jdb *JavDB) searchMovie(keyword string) ([]*model.MovieSearchResult, int, error) {
+	results, out := jdb.searchMovieContext(context.Background(), keyword)
+	return results, out.StatusCode, out.Err
+}
+
+func (jdb *JavDB) searchMovieContext(ctx context.Context, keyword string) ([]*model.MovieSearchResult, javDBAttemptOutcome) {
 	var results []*model.MovieSearchResult
 	c := jdb.ClonedCollector()
+	if ctx != nil {
+		c.Context = ctx
+	}
 
-	var statusCode int
-	var loginRequired bool
+	var inspection javDBResponseInspection
 	c.OnResponse(func(r *colly.Response) {
-		if isJavDBLoginResponse(r) {
-			loginRequired = true
-		}
+		inspection = mergeJavDBInspection(inspection, inspectJavDBResponse(r, hasJavDBMovieContent))
 	})
 	c.OnError(func(r *colly.Response, err error) {
-		if r != nil {
-			statusCode = r.StatusCode
-		}
+		inspection = mergeJavDBInspection(inspection, inspectJavDBResponse(r, hasJavDBMovieContent))
 	})
 
 	c.OnXML(`//div[contains(@class,"movie-list")]//div[contains(@class,"item")]/a[contains(@class,"box")]`, func(e *colly.XMLElement) {
@@ -1084,43 +1191,25 @@ func (jdb *JavDB) searchMovie(keyword string) ([]*model.MovieSearchResult, int, 
 		endpoint = searchURL
 	}
 	err := c.Visit(fmt.Sprintf(endpoint, url.QueryEscape(keyword)))
-	if loginRequired {
-		return nil, statusCode, ErrLoginRequired
+	outcome := classifyJavDBAttemptError(inspection, err)
+	if outcome.Kind != javDBFailureNone || outcome.Err != nil {
+		return nil, outcome
 	}
-	if err != nil {
-		return nil, statusCode, err
-	}
-	return results, statusCode, nil
+	return results, outcome
 }
 
-func (jdb *JavDB) searchMovieOrigin(keyword string) ([]*model.MovieSearchResult, error) {
-	if err := jdb.ensureCookieCloudCookies(); err != nil {
-		return nil, err
-	}
-	if number.IsWestern(keyword) {
-		jdb.getWesternLimiter().Wait()
-	}
-	attemptStart := time.Now()
-	results, statusCode, err := jdb.searchMovie(keyword)
-	firstErr := javDBRequestError(statusCode, err)
-	if isSessionRecoveryError(statusCode, firstErr) {
-		refreshed, refreshErr := jdb.refreshSessionAfterFailure(attemptStart, firstErr)
-		if refreshErr != nil {
-			return nil, refreshErr
-		}
-		if refreshed {
-			resultsRetry, statusCodeRetry, retryErr := jdb.searchMovie(keyword)
-			retryErr = javDBRequestError(statusCodeRetry, retryErr)
-			if retryErr != nil {
-				return nil, retryErr
+func (jdb *JavDB) searchMovieOriginContext(ctx context.Context, keyword string) ([]*model.MovieSearchResult, error) {
+	westernWaited := false
+	isWestern := number.IsWestern(keyword)
+	return executeJavDBWithRecovery(ctx, jdb.getSessionCoordinator(), jdb, func(attemptCtx context.Context) ([]*model.MovieSearchResult, javDBAttemptOutcome) {
+		if isWestern && !westernWaited {
+			westernWaited = true
+			if err := jdb.getWesternLimiter().WaitContext(attemptCtx); err != nil {
+				return nil, javDBAttemptOutcome{Err: err}
 			}
-			return resultsRetry, nil
 		}
-	}
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return results, nil
+		return jdb.searchMovieContext(attemptCtx, keyword)
+	})
 }
 
 func hasWesternEquivalentResult(keyword string, results []*model.MovieSearchResult) bool {
@@ -1162,6 +1251,17 @@ func mergeWesternSearchResults(keyword string, primary, secondary []*model.Movie
 }
 
 func (jdb *JavDB) SearchMovie(keyword string) ([]*model.MovieSearchResult, error) {
+	return jdb.SearchMovieContext(context.Background(), keyword)
+}
+
+// SearchMovieContext 带上下文与总预算上限搜索影片，使欧美限速排队与年份替代查询共享同一 request_deadline。
+func (jdb *JavDB) SearchMovieContext(ctx context.Context, keyword string) ([]*model.MovieSearchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if jdb.shouldUseMirror(jdb.searchURL) {
 		mirror, mirrorErr := jdb.getMirrorClient()
 		if mirrorErr == nil && mirror != nil {
@@ -1190,21 +1290,29 @@ func (jdb *JavDB) SearchMovie(keyword string) ([]*model.MovieSearchResult, error
 			log.Printf("JavDB mirror search missed; using origin")
 		}
 	}
-	results, err := jdb.searchMovieOrigin(keyword)
+
+	reqCtx, _, cancel := withJavDBRecoveryBudget(ctx, jdb.getSessionCoordinator())
+	defer cancel()
+
+	results, err := jdb.searchMovieOriginContext(reqCtx, keyword)
 	if err != nil {
 		return nil, err
 	}
 	if number.IsWestern(keyword) {
 		if !hasWesternEquivalentResult(keyword, results) {
 			if alt, ok := number.WesternYearAlternate(keyword); ok {
-				altResults, altErr := jdb.searchMovieOrigin(alt)
-				if altErr != nil {
-					if len(results) == 0 {
-						return nil, altErr
+				if reqCtx.Err() == nil {
+					altResults, altErr := jdb.searchMovieOriginContext(reqCtx, alt)
+					if altErr != nil {
+						if len(results) == 0 {
+							return nil, altErr
+						}
+						log.Printf("JavDB western alternate search (%s) failed: %v", alt, altErr)
+					} else if len(altResults) > 0 {
+						results = mergeWesternSearchResults(keyword, results, altResults)
 					}
-					log.Printf("JavDB western alternate search (%s) failed: %v", alt, altErr)
-				} else if len(altResults) > 0 {
-					results = mergeWesternSearchResults(keyword, results, altResults)
+				} else if len(results) == 0 {
+					return nil, reqCtx.Err()
 				}
 			}
 		} else if len(results) > 1 {

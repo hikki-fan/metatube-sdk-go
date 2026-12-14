@@ -1,6 +1,7 @@
 package javdb
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
@@ -37,6 +38,7 @@ type cookieCloudResponse struct {
 }
 
 type cookieCloudPayload struct {
+	Autofilm   string                         `json:"autofilm,omitempty"`
 	CookieData map[string][]cookieCloudCookie `json:"cookie_data"`
 }
 
@@ -48,21 +50,71 @@ type cookieCloudCookie struct {
 	Value          string  `json:"value"`
 	Domain         string  `json:"domain"`
 	Path           string  `json:"path"`
+	HostOnly       *bool   `json:"hostOnly,omitempty"`
 	Secure         bool    `json:"secure"`
 	HTTPOnly       bool    `json:"httpOnly"`
 	SameSite       string  `json:"sameSite"`
 	ExpirationDate float64 `json:"expirationDate"`
 }
 
-func (c *cookieCloudClient) fetchCookies() ([]*http.Cookie, error) {
-	if c == nil {
-		return nil, errors.New("CookieCloud is not configured")
+type cookieCloudSnapshot struct {
+	Cookies        []*http.Cookie
+	HostOnly       []bool
+	Origin         string
+	Autofilm       string
+	Dedicated      bool
+	Fingerprint    string
+	RawOriginCount int
+	AllExpired     bool
+	FetchedAt      time.Time
+}
+
+func sanitizeCookieCloudNetErr(err error) string {
+	if err == nil {
+		return ""
 	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded.Error()
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled.Error()
+	}
+	return "network request failed"
+}
+
+func (c *cookieCloudClient) fetchCookies() ([]*http.Cookie, error) {
+	snapshot, err := c.fetchSnapshot(context.Background(), baseURL)
+	if err != nil {
+		return nil, err
+	}
+	return snapshot.Cookies, nil
+}
+
+func (c *cookieCloudClient) fetchSnapshot(ctx context.Context, origin string) (*cookieCloudSnapshot, error) {
+	if c == nil {
+		return nil, fmt.Errorf("%w: CookieCloud is not configured", ErrCookieCloudUnavailable)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normalizedOrigin, err := normalizeOriginURL(origin)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCookieCloudOwnershipInvalid, err)
+	}
+	originHost, err := normalizeOriginHost(normalizedOrigin)
+	if err != nil {
+		return nil, err
+	}
+
 	host := strings.TrimRight(c.host, "/")
 	uuid := url.PathEscape(strings.TrimSpace(c.uuid))
-	request, err := http.NewRequest(http.MethodGet, host+"/get/"+uuid, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, host+"/get/"+uuid, nil)
 	if err != nil {
-		return nil, fmt.Errorf("create CookieCloud request: %w", err)
+		return nil, fmt.Errorf("%w: create CookieCloud request failed", ErrCookieCloudUnavailable)
 	}
 	request.Header.Set("Accept", "application/json")
 	client := c.httpClient
@@ -71,26 +123,26 @@ func (c *cookieCloudClient) fetchCookies() ([]*http.Cookie, error) {
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("request CookieCloud: %w", err)
+		return nil, fmt.Errorf("%w: request CookieCloud: %s", ErrCookieCloudUnavailable, sanitizeCookieCloudNetErr(err))
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("CookieCloud returned HTTP %d", response.StatusCode)
+		return nil, fmt.Errorf("%w: CookieCloud returned HTTP %d", ErrCookieCloudUnavailable, response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxCookieCloudResponseSize))
 	if err != nil {
-		return nil, fmt.Errorf("read CookieCloud response: %w", err)
+		return nil, fmt.Errorf("%w: read CookieCloud response failed", ErrCookieCloudUnavailable)
 	}
 	var envelope cookieCloudResponse
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, fmt.Errorf("decode CookieCloud response: %w", err)
+		return nil, fmt.Errorf("%w: decode CookieCloud response failed", ErrCookieCloudUnavailable)
 	}
 	if strings.TrimSpace(envelope.Encrypted) == "" {
-		return nil, errors.New("CookieCloud response does not contain encrypted data")
+		return nil, fmt.Errorf("%w: CookieCloud response does not contain encrypted data", ErrCookieCloudUnavailable)
 	}
 	plain, err := decryptCookieCloud(envelope.Encrypted, c.uuid, c.password, envelope.CryptoType)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt CookieCloud data: %w", err)
+		return nil, fmt.Errorf("%w: decrypt CookieCloud data: %v", ErrCookieCloudDecryptFailed, err)
 	}
 
 	var payload cookieCloudPayload
@@ -100,18 +152,64 @@ func (c *cookieCloudClient) fetchCookies() ([]*http.Cookie, error) {
 		var legacy map[string][]cookieCloudCookie
 		if legacyErr := json.Unmarshal(plain, &legacy); legacyErr != nil {
 			if err != nil {
-				return nil, fmt.Errorf("decode CookieCloud payload: %w", err)
+				return nil, fmt.Errorf("%w: decode CookieCloud payload failed", ErrCookieCloudDecryptFailed)
 			}
-			return nil, errors.New("CookieCloud payload does not contain cookie data")
+			return nil, fmt.Errorf("%w: CookieCloud payload does not contain cookie data", ErrCookieCloudDecryptFailed)
 		}
 		payload.CookieData = legacy
+		payload.Autofilm = ""
 	}
-	return cookieCloudCookies(payload.CookieData), nil
+
+	now := time.Now()
+	snapshot := &cookieCloudSnapshot{
+		Origin:    normalizedOrigin,
+		Autofilm:  payload.Autofilm,
+		FetchedAt: now,
+	}
+
+	if payload.Autofilm != "" {
+		if payload.Autofilm != cookieCloudAutofilmMarker {
+			return nil, fmt.Errorf("%w: unexpected autofilm marker", ErrCookieCloudOwnershipInvalid)
+		}
+		snapshot.Dedicated = true
+		fp, matchedCount, fpErr := cookieFingerprintV1FromMap(payload.CookieData, normalizedOrigin)
+		if fpErr != nil {
+			return nil, fpErr
+		}
+		snapshot.Fingerprint = fp
+		snapshot.RawOriginCount = matchedCount
+
+		cookies, hostOnlyFlags, originActiveCount := cookieCloudCookiesWithMeta(payload.CookieData, now, originHost, true)
+		snapshot.Cookies = cookies
+		snapshot.HostOnly = hostOnlyFlags
+		if originActiveCount == 0 {
+			snapshot.AllExpired = true
+			return snapshot, fmt.Errorf("%w: all origin cookies are expired", ErrCookieCloudCookiesExpired)
+		}
+		return snapshot, nil
+	}
+
+	cookies, hostOnlyFlags, _ := cookieCloudCookiesWithMeta(payload.CookieData, now, originHost, false)
+	snapshot.Cookies = cookies
+	snapshot.HostOnly = hostOnlyFlags
+	return snapshot, nil
 }
 
 func cookieCloudCookies(byDomain map[string][]cookieCloudCookie) []*http.Cookie {
+	cookies, _, _ := cookieCloudCookiesWithMeta(byDomain, time.Now(), "", false)
+	return cookies
+}
+
+func cookieCloudCookiesWithMeta(
+	byDomain map[string][]cookieCloudCookie,
+	now time.Time,
+	originHost string,
+	restrictToOrigin bool,
+) ([]*http.Cookie, []bool, int) {
 	var result []*http.Cookie
-	now := time.Now()
+	var hostOnlyFlags []bool
+	originActiveCount := 0
+
 	domains := make([]string, 0, len(byDomain))
 	for domain := range byDomain {
 		domains = append(domains, domain)
@@ -119,7 +217,7 @@ func cookieCloudCookies(byDomain map[string][]cookieCloudCookie) []*http.Cookie 
 	sort.Strings(domains)
 	for _, domain := range domains {
 		entries := byDomain[domain]
-		if !cookieCloudDomainAllowed(domain) {
+		if !restrictToOrigin && !cookieCloudDomainAllowed(domain) {
 			continue
 		}
 		for _, entry := range entries {
@@ -128,9 +226,13 @@ func cookieCloudCookies(byDomain map[string][]cookieCloudCookie) []*http.Cookie 
 			}
 			cookieDomain := strings.TrimSpace(entry.Domain)
 			if cookieDomain == "" {
-				cookieDomain = domain
+				cookieDomain = strings.TrimSpace(domain)
 			}
-			if !cookieCloudDomainAllowed(cookieDomain) {
+			if restrictToOrigin {
+				if !cookieMatchesOriginHost(cookieDomain, originHost) {
+					continue
+				}
+			} else if !cookieCloudDomainAllowed(cookieDomain) {
 				continue
 			}
 			cookie := &http.Cookie{
@@ -162,10 +264,14 @@ func cookieCloudCookies(byDomain map[string][]cookieCloudCookie) []*http.Cookie 
 			case "none", "no_restriction":
 				cookie.SameSite = http.SameSiteNoneMode
 			}
+			if originHost != "" && cookieMatchesOriginHost(cookieDomain, originHost) {
+				originActiveCount++
+			}
 			result = append(result, cookie)
+			hostOnlyFlags = append(hostOnlyFlags, cookieHostOnlyBool(cookieDomain, entry.HostOnly))
 		}
 	}
-	return result
+	return result, hostOnlyFlags, originActiveCount
 }
 
 func cookieCloudDomainAllowed(domain string) bool {

@@ -12,6 +12,7 @@ import (
 	"github.com/metatube-community/metatube-sdk-go/database"
 	"github.com/metatube-community/metatube-sdk-go/engine"
 	"github.com/metatube-community/metatube-sdk-go/internal/envconfig"
+	"github.com/metatube-community/metatube-sdk-go/provider/javdb"
 	"github.com/metatube-community/metatube-sdk-go/route"
 	"github.com/metatube-community/metatube-sdk-go/route/auth"
 )
@@ -90,6 +91,20 @@ func Router(names ...string) *gin.Engine {
 	// set movie provider configs if any
 	for provider, config := range envconfig.MovieProviderConfigs.Iterator() {
 		opts = append(opts, engine.WithMovieProviderConfig(provider, config))
+	}
+
+	// inject process-level JavDB session recovery configuration if present
+	sessionCfg := envconfig.LoadJavDBSessionConfig()
+	if sessionCfg.Invalid() {
+		opts = append(opts, engine.WithJavDBSessionRecoveryConfigError(sessionCfg.Err))
+	} else {
+		opts = append(opts, engine.WithJavDBSessionRecovery(javdb.SessionRecoveryConfig{
+			AutoFilmBaseURL:      sessionCfg.AutoFilmBaseURL,
+			AutoFilmRefreshToken: sessionCfg.AutoFilmRefreshToken,
+			CallbackToken:        sessionCfg.CallbackToken,
+			RecoveryWait:         sessionCfg.RecoveryWait,
+			RecoveryBudget:       sessionCfg.RecoveryBudget,
+		}))
 	}
 
 	app := engine.New(db, opts...)

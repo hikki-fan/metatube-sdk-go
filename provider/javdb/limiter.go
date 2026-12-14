@@ -1,6 +1,7 @@
 package javdb
 
 import (
+	"context"
 	"math/rand"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ const (
 // WesternSearchLimiter serializes and spaces out Western scene searches.
 type WesternSearchLimiter struct {
 	mu           sync.Mutex
+	gate         chan struct{}
 	interval     time.Duration
 	minInterval  time.Duration
 	maxInterval  time.Duration
@@ -37,7 +39,6 @@ func NewWesternSearchLimiter(interval time.Duration) *WesternSearchLimiter {
 		minInterval:  interval,
 		maxInterval:  interval,
 		now:          time.Now,
-		sleep:        time.Sleep,
 		randomInt63n: rand.Int63n,
 	}
 }
@@ -56,7 +57,6 @@ func NewRandomWesternSearchLimiter(minInterval, maxInterval time.Duration) *West
 		minInterval:  minInterval,
 		maxInterval:  maxInterval,
 		now:          time.Now,
-		sleep:        time.Sleep,
 		randomInt63n: rand.Int63n,
 	}
 }
@@ -129,26 +129,94 @@ func (l *WesternSearchLimiter) nextIntervalLocked(minInterval, maxInterval time.
 	return minInterval + time.Duration(randomInt63n(span+1))
 }
 
+func (l *WesternSearchLimiter) gateChan() chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.gate == nil {
+		l.gate = make(chan struct{}, 1)
+		l.gate <- struct{}{}
+	}
+	return l.gate
+}
+
+func (l *WesternSearchLimiter) nowFuncLocked() func() time.Time {
+	if l.now != nil {
+		return l.now
+	}
+	return time.Now
+}
+
 // Wait blocks until a randomly selected configured interval has elapsed since
 // the last search. Calls are serialized so concurrent engine searches cannot
 // bypass the delay.
 func (l *WesternSearchLimiter) Wait() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	_ = l.WaitContext(context.Background())
+}
 
+// WaitContext blocks until a randomly selected configured interval has elapsed
+// since the last search, or returns early with ctx.Err() if ctx is canceled or
+// exceeds its deadline while queued or waiting.
+func (l *WesternSearchLimiter) WaitContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	gate := l.gateChan()
+	select {
+	case <-gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { gate <- struct{}{} }()
+
+	l.mu.Lock()
 	minInterval, maxInterval := l.intervalRangeLocked()
+	nowFn := l.nowFuncLocked()
+	sleepFn := l.sleep
 	if maxInterval <= 0 {
-		l.lastTime = l.now()
-		return
+		l.lastTime = nowFn()
+		l.mu.Unlock()
+		return nil
 	}
 
 	interval := l.nextIntervalLocked(minInterval, maxInterval)
-	now := l.now()
+	now := nowFn()
+	var waitDur time.Duration
 	if !l.lastTime.IsZero() {
 		elapsed := now.Sub(l.lastTime)
 		if elapsed < interval {
-			l.sleep(interval - elapsed)
+			waitDur = interval - elapsed
 		}
 	}
-	l.lastTime = l.now()
+	l.mu.Unlock()
+
+	if waitDur > 0 {
+		if sleepFn != nil {
+			sleepFn(waitDur)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		} else {
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return ctx.Err()
+			}
+		}
+	}
+
+	l.mu.Lock()
+	l.lastTime = l.nowFuncLocked()()
+	l.mu.Unlock()
+	return nil
 }

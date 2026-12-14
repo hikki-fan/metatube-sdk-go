@@ -1,6 +1,7 @@
 package javdb
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/metatube-community/metatube-sdk-go/common/number"
 	"github.com/metatube-community/metatube-sdk-go/internal/envconfig"
@@ -219,4 +221,38 @@ func TestWesternSearchLimiter_Scope(t *testing.T) {
 	for _, tc := range nonWesternCases {
 		assert.False(t, number.IsWestern(tc), "Expected %s to NOT be recognized as Western scene", tc)
 	}
+}
+
+func TestWesternSearchLimiter_WaitContext_CancelsDuringSleepAndQueue(t *testing.T) {
+	limiter := NewWesternSearchLimiter(500 * time.Millisecond)
+
+	// 首次立即通过。
+	require.NoError(t, limiter.WaitContext(context.Background()))
+
+	// 第二个调用进入睡眠后被超时取消。
+	sleepCtx, sleepCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer sleepCancel()
+	start := time.Now()
+	err := limiter.WaitContext(sleepCtx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 200*time.Millisecond)
+
+	// 第三个调用进入长睡眠占用 gate，第四个调用在排队阶段被 ctx 立即取消。
+	holderCtx, holderCancel := context.WithCancel(context.Background())
+	defer holderCancel()
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- limiter.WaitContext(holderCtx)
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	queuedCtx, queuedCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer queuedCancel()
+	queueStart := time.Now()
+	err = limiter.WaitContext(queuedCtx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(queueStart), 200*time.Millisecond)
+
+	holderCancel()
+	require.ErrorIs(t, <-holderDone, context.Canceled)
 }

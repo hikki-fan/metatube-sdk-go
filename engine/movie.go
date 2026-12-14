@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -17,7 +18,20 @@ import (
 	"github.com/metatube-community/metatube-sdk-go/engine/providerid"
 	"github.com/metatube-community/metatube-sdk-go/model"
 	mt "github.com/metatube-community/metatube-sdk-go/provider"
+	"github.com/metatube-community/metatube-sdk-go/provider/javdb"
 )
+
+type movieSearcherContext interface {
+	SearchMovieContext(ctx context.Context, keyword string) ([]*model.MovieSearchResult, error)
+}
+
+type movieInfoByURLContext interface {
+	GetMovieInfoByURLContext(ctx context.Context, rawURL string) (*model.MovieInfo, error)
+}
+
+type movieInfoByIDContext interface {
+	GetMovieInfoByIDContext(ctx context.Context, id string) (*model.MovieInfo, error)
+}
 
 func (e *Engine) searchMovieFromDB(keyword, rawID string, provider mt.MovieProvider) (results []*model.MovieSearchResult, err error) {
 	var infos []*model.MovieInfo
@@ -48,6 +62,13 @@ func (e *Engine) searchMovieFromDB(keyword, rawID string, provider mt.MovieProvi
 }
 
 func (e *Engine) searchMovie(keyword string, provider mt.MovieProvider, fallbackID string) (results []*model.MovieSearchResult, err error) {
+	return e.searchMovieContext(context.Background(), keyword, provider, fallbackID)
+}
+
+func (e *Engine) searchMovieContext(ctx context.Context, keyword string, provider mt.MovieProvider, fallbackID string) (results []*model.MovieSearchResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Regular keyword searching.
 	if searcher, ok := provider.(mt.MovieSearcher); ok {
 		if keyword = searcher.NormalizeMovieKeyword(keyword); keyword == "" {
@@ -68,10 +89,13 @@ func (e *Engine) searchMovie(keyword string, provider mt.MovieProvider, fallback
 				}
 			}()
 		}
+		if ctxSearcher, ok := provider.(movieSearcherContext); ok {
+			return ctxSearcher.SearchMovieContext(ctx, keyword)
+		}
 		return searcher.SearchMovie(keyword)
 	}
 	// Fallback to movie info querying.
-	info, err := e.getMovieInfoByProviderID(provider, keyword, true)
+	info, err := e.getMovieInfoByProviderIDContext(ctx, provider, keyword, true)
 	if err != nil {
 		return nil, err
 	}
@@ -79,6 +103,13 @@ func (e *Engine) searchMovie(keyword string, provider mt.MovieProvider, fallback
 }
 
 func (e *Engine) SearchMovie(keyword, name string, fallback bool) ([]*model.MovieSearchResult, error) {
+	return e.SearchMovieContext(context.Background(), keyword, name, fallback)
+}
+
+func (e *Engine) SearchMovieContext(ctx context.Context, keyword, name string, fallback bool) ([]*model.MovieSearchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var fallbackID string
 	if fallback {
 		fallbackID = strings.TrimSpace(keyword)
@@ -90,10 +121,17 @@ func (e *Engine) SearchMovie(keyword, name string, fallback bool) ([]*model.Movi
 	if err != nil {
 		return nil, err
 	}
-	return e.searchMovie(keyword, provider, fallbackID)
+	return e.searchMovieContext(ctx, keyword, provider, fallbackID)
 }
 
 func (e *Engine) searchMovieAll(keyword string) (results []*model.MovieSearchResult, err error) {
+	return e.searchMovieAllContext(context.Background(), keyword)
+}
+
+func (e *Engine) searchMovieAllContext(ctx context.Context, keyword string) (results []*model.MovieSearchResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	type response struct {
 		Results   []*model.MovieSearchResult
 		Error     error
@@ -111,7 +149,7 @@ func (e *Engine) searchMovieAll(keyword string) (results []*model.MovieSearchRes
 		// Async searching.
 		go func(provider mt.MovieProvider) {
 			defer wg.Done()
-			innerResults, innerErr := e.searchMovie(keyword, provider, "")
+			innerResults, innerErr := e.searchMovieContext(ctx, keyword, provider, "")
 			respCh <- response{
 				Results:   innerResults,
 				Error:     innerErr,
@@ -152,7 +190,15 @@ func (e *Engine) searchMovieAll(keyword string) (results []*model.MovieSearchRes
 }
 
 // SearchMovieAll searches the keyword from all providers.
-func (e *Engine) SearchMovieAll(keyword string, fallback bool) (results []*model.MovieSearchResult, err error) {
+func (e *Engine) SearchMovieAll(keyword string, fallback bool) ([]*model.MovieSearchResult, error) {
+	return e.SearchMovieAllContext(context.Background(), keyword, fallback)
+}
+
+// SearchMovieAllContext searches the keyword from all providers with request context propagation.
+func (e *Engine) SearchMovieAllContext(ctx context.Context, keyword string, fallback bool) (results []*model.MovieSearchResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	rawID := strings.TrimSpace(keyword)
 	if keyword = number.Trim(keyword); keyword == "" {
 		return nil, mt.ErrInvalidKeyword
@@ -205,7 +251,7 @@ func (e *Engine) SearchMovieAll(keyword string, fallback bool) (results []*model
 		}()
 	}
 
-	results, err = e.searchMovieAll(keyword)
+	results, err = e.searchMovieAllContext(ctx, keyword)
 	return
 }
 
@@ -242,24 +288,73 @@ func (e *Engine) getMovieInfoWithCallback(provider mt.MovieProvider, id string, 
 	return callback()
 }
 
+func (e *Engine) javdbMovieURL(jdb *javdb.JavDB, id string) string {
+	if binding, ok := jdb.CookieCloudBinding(); ok && strings.TrimSpace(binding.Origin) != "" {
+		return strings.TrimRight(strings.TrimSpace(binding.Origin), "/") + "/v/" + id
+	}
+	if e != nil && e.movieProviderConfigs != nil {
+		if cfg, ok := e.movieProviderConfigs.Get(javdb.Name); ok && cfg != nil {
+			for _, key := range []string{"base_url", "javdb_base_url"} {
+				if cfg.Has(key) {
+					if val, err := cfg.GetString(key); err == nil && strings.TrimSpace(val) != "" {
+						return strings.TrimRight(strings.TrimSpace(val), "/") + "/v/" + id
+					}
+				}
+			}
+		}
+	}
+	base := "https://javdb.com"
+	if u := jdb.URL(); u != nil && u.String() != "" {
+		base = strings.TrimRight(u.String(), "/")
+	}
+	return base + "/v/" + id
+}
+
 func (e *Engine) getMovieInfoByProviderID(provider mt.MovieProvider, id string, lazy bool) (*model.MovieInfo, error) {
+	return e.getMovieInfoByProviderIDContext(context.Background(), provider, id, lazy)
+}
+
+func (e *Engine) getMovieInfoByProviderIDContext(ctx context.Context, provider mt.MovieProvider, id string, lazy bool) (*model.MovieInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if id = provider.NormalizeMovieID(id); id == "" {
 		return nil, mt.ErrInvalidID
 	}
 	return e.getMovieInfoWithCallback(provider, id, lazy, func() (*model.MovieInfo, error) {
+		if ctxProvider, ok := provider.(movieInfoByIDContext); ok {
+			return ctxProvider.GetMovieInfoByIDContext(ctx, id)
+		}
+		if jdb, ok := provider.(*javdb.JavDB); ok {
+			return jdb.GetMovieInfoByURLContext(ctx, e.javdbMovieURL(jdb, id))
+		}
 		return provider.GetMovieInfoByID(id)
 	})
 }
 
 func (e *Engine) GetMovieInfoByProviderID(pid providerid.ProviderID, lazy bool) (*model.MovieInfo, error) {
+	return e.GetMovieInfoByProviderIDContext(context.Background(), pid, lazy)
+}
+
+func (e *Engine) GetMovieInfoByProviderIDContext(ctx context.Context, pid providerid.ProviderID, lazy bool) (*model.MovieInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	provider, err := e.GetMovieProviderByName(pid.Provider)
 	if err != nil {
 		return nil, err
 	}
-	return e.getMovieInfoByProviderID(provider, pid.ID, lazy)
+	return e.getMovieInfoByProviderIDContext(ctx, provider, pid.ID, lazy)
 }
 
 func (e *Engine) getMovieInfoByProviderURL(provider mt.MovieProvider, rawURL string, lazy bool) (*model.MovieInfo, error) {
+	return e.getMovieInfoByProviderURLContext(context.Background(), provider, rawURL, lazy)
+}
+
+func (e *Engine) getMovieInfoByProviderURLContext(ctx context.Context, provider mt.MovieProvider, rawURL string, lazy bool) (*model.MovieInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	id, err := provider.ParseMovieIDFromURL(rawURL)
 	switch {
 	case err != nil:
@@ -268,14 +363,24 @@ func (e *Engine) getMovieInfoByProviderURL(provider mt.MovieProvider, rawURL str
 		return nil, mt.ErrInvalidURL
 	}
 	return e.getMovieInfoWithCallback(provider, id, lazy, func() (*model.MovieInfo, error) {
+		if ctxProvider, ok := provider.(movieInfoByURLContext); ok {
+			return ctxProvider.GetMovieInfoByURLContext(ctx, rawURL)
+		}
 		return provider.GetMovieInfoByURL(rawURL)
 	})
 }
 
 func (e *Engine) GetMovieInfoByURL(rawURL string, lazy bool) (*model.MovieInfo, error) {
+	return e.GetMovieInfoByURLContext(context.Background(), rawURL, lazy)
+}
+
+func (e *Engine) GetMovieInfoByURLContext(ctx context.Context, rawURL string, lazy bool) (*model.MovieInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	provider, err := e.GetMovieProviderByURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	return e.getMovieInfoByProviderURL(provider, rawURL, lazy)
+	return e.getMovieInfoByProviderURLContext(ctx, provider, rawURL, lazy)
 }

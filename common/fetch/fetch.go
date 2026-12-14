@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/go-cleanhttp"
@@ -50,6 +51,7 @@ type Config struct {
 }
 
 type Fetcher struct {
+	jarMu  sync.Mutex
 	client *http.Client
 	config *Config
 }
@@ -120,13 +122,18 @@ func (f *Fetcher) SetCookies(rawURL string, cookies []*http.Cookie) error {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("invalid cookie URL")
 	}
-	if f.client.Jar == nil {
-		f.client.Jar, err = cookiejar.New(nil)
+	f.jarMu.Lock()
+	jar := f.client.Jar
+	if jar == nil {
+		jar, err = cookiejar.New(nil)
 		if err != nil {
+			f.jarMu.Unlock()
 			return fmt.Errorf("create cookie jar: %w", err)
 		}
+		f.client.Jar = jar
 	}
-	f.client.Jar.SetCookies(u, cookies)
+	f.jarMu.Unlock()
+	jar.SetCookies(u, cookies)
 	return nil
 }
 

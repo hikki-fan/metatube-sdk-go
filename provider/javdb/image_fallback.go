@@ -1,6 +1,7 @@
 package javdb
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strings"
@@ -31,6 +32,18 @@ type javDBImageFallbackCall struct {
 // GetMovieImageFallbackURLsByID reads only the image projection from JavDB's
 // origin detail page. It intentionally bypasses the mirror and metadata DB.
 func (jdb *JavDB) GetMovieImageFallbackURLsByID(id string) ([]string, error) {
+	return jdb.GetMovieImageFallbackURLsByIDContext(context.Background(), id)
+}
+
+// GetMovieImageFallbackURLsByIDContext 带上下文读取原站详情页图片投影并复用共享会话恢复，
+// 同时保持最终 URL 与影片 ID 一致性校验。
+func (jdb *JavDB) GetMovieImageFallbackURLsByIDContext(ctx context.Context, id string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	normalizedID := jdb.NormalizeMovieID(id)
 	if normalizedID == "" || normalizedID != id || strings.ContainsAny(id, "/\\?#%\x00\r\n\t ") || id == "." || id == ".." {
 		return nil, provider.ErrInvalidID
@@ -53,8 +66,12 @@ func (jdb *JavDB) GetMovieImageFallbackURLsByID(id string) ([]string, error) {
 	}
 	if call, ok := jdb.imageFallbackCalls[id]; ok {
 		jdb.imageFallbackMu.Unlock()
-		<-call.done
-		return cloneImageFallbackURLs(call.urls), call.err
+		select {
+		case <-call.done:
+			return cloneImageFallbackURLs(call.urls), call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	call := &javDBImageFallbackCall{done: make(chan struct{})}
 	if jdb.imageFallbackCalls == nil {
@@ -63,7 +80,9 @@ func (jdb *JavDB) GetMovieImageFallbackURLsByID(id string) ([]string, error) {
 	jdb.imageFallbackCalls[id] = call
 	jdb.imageFallbackMu.Unlock()
 
-	call.urls, call.err = jdb.fetchMovieImageFallbackURLs(id)
+	fetchCtx, _, cancel := withJavDBRecoveryBudget(ctx, jdb.getSessionCoordinator())
+	call.urls, call.err = jdb.fetchMovieImageFallbackURLsContext(fetchCtx, id)
+	cancel()
 
 	jdb.imageFallbackMu.Lock()
 	ttl := javDBImageFallbackCacheTTL
@@ -89,6 +108,10 @@ func (jdb *JavDB) GetMovieImageFallbackURLsByID(id string) ([]string, error) {
 }
 
 func (jdb *JavDB) fetchMovieImageFallbackURLs(id string) ([]string, error) {
+	return jdb.fetchMovieImageFallbackURLsContext(context.Background(), id)
+}
+
+func (jdb *JavDB) fetchMovieImageFallbackURLsContext(ctx context.Context, id string) ([]string, error) {
 	endpoint := jdb.movieURL
 	if endpoint == "" {
 		endpoint = movieURL
@@ -100,7 +123,7 @@ func (jdb *JavDB) fetchMovieImageFallbackURLs(id string) ([]string, error) {
 	}
 
 	var finalURL string
-	info, err := jdb.getMovieInfoByURLWithRecoveryAndFinalURL(rawURL, &finalURL)
+	info, err := jdb.getMovieInfoByURLWithRecoveryAndFinalURLContext(ctx, rawURL, &finalURL)
 	if err != nil {
 		return nil, err
 	}

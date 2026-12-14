@@ -27,6 +27,10 @@ func New(app *engine.Engine, v auth.Validator) *gin.Engine {
 		r.NoMethod(notAllowed())
 	}
 
+	// internal JavDB session-refreshed callback must be registered before
+	// redirect middleware and independent of optional API authentication.
+	registerInternalJavDBSessionRoute(r, app)
+
 	// redirection middleware
 	r.Use(redirect(app))
 

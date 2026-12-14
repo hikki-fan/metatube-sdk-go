@@ -1,7 +1,10 @@
 package javdb
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
@@ -29,6 +32,8 @@ var (
 	_ provider.ProxySetter          = (*JavDBActor)(nil)
 	_ provider.RequestTimeoutSetter = (*JavDBActor)(nil)
 	_ provider.ConfigSetter         = (*JavDBActor)(nil)
+	_ SessionTarget                 = (*JavDBActor)(nil)
+	_ javDBLocalSessionOps          = (*JavDBActor)(nil)
 )
 
 const (
@@ -47,6 +52,8 @@ type JavDBActor struct {
 	searchEndpoint string
 	pageEndpoint   string
 
+	originBaseURL string
+
 	mirrorMu         sync.Mutex
 	mirrorEnabled    bool
 	mirrorBaseURL    string
@@ -58,24 +65,33 @@ type JavDBActor struct {
 	mirrorConfigured bool
 	mirror           javDBActorMirror
 
-	cookieCloudMu          sync.Mutex
-	cookieCloud            *cookieCloudClient
-	cookieCloudProxy       string
-	cookieCloudHTTPClient  *http.Client
-	cookieCloudTimeout     time.Duration
-	cookieCloudLastAttempt time.Time
-	cookieCloudLastSuccess time.Time
-	cookieCloudLoaded      bool
-	cookieCloudLastError   error
+	cookieCloudMu                 sync.Mutex
+	cookieCloud                   *cookieCloudClient
+	cookieCloudProxy              string
+	cookieCloudHTTPClient         *http.Client
+	cookieCloudTimeout            time.Duration
+	cookieCloudLastAttempt        time.Time
+	cookieCloudLastSuccess        time.Time
+	cookieCloudLastFailure        time.Time
+	cookieCloudLoaded             bool
+	cookieCloudLastError          error
+	cookieCloudFingerprint        string
+	cookieCloudDedicated          bool
+	cookieCloudExpiredFingerprint string
+
+	sessionCoordinatorMu sync.RWMutex
+	sessionCoordinator   *SessionCoordinator
+	managedCookies       managedCookieJarState
 
 	browserTransport *chrometransport.Transport
 }
 
 func NewActor() *JavDBActor {
 	fetchCfg := &fetch.Config{
-		UserAgent: defaultJavDBUserAgent,
-		Referer:   actorBaseURL,
-		Headers:   javDBImageHeaders(actorBaseURL),
+		UserAgent:     defaultJavDBUserAgent,
+		Referer:       actorBaseURL,
+		Headers:       javDBImageHeaders(actorBaseURL),
+		EnableCookies: true,
 	}
 	scraperOpts := []scraper.Option{
 		scraper.WithUserAgent(defaultJavDBUserAgent),
@@ -95,6 +111,7 @@ func NewActor() *JavDBActor {
 			ActorProviderName, actorBaseURL, ActorPriority,
 			language.Japanese,
 			scraperOpts...),
+		originBaseURL:    actorBaseURL,
 		searchEndpoint:   actorSearchURL,
 		pageEndpoint:     actorPageURL,
 		mirrorEnabled:    defaultMirrorEnabled,
@@ -182,6 +199,75 @@ func (jdb *JavDBActor) SetRequestTimeout(timeout time.Duration) {
 	jdb.cookieCloudTimeout = timeout
 	jdb.cookieCloudHTTPClient = nil
 	jdb.cookieCloudMu.Unlock()
+}
+
+// SetSessionCoordinator 绑定共享会话协调器；若协调器非空，同时将其注册为同步目标。
+func (jdb *JavDBActor) SetSessionCoordinator(c *SessionCoordinator) {
+	jdb.sessionCoordinatorMu.Lock()
+	jdb.sessionCoordinator = c
+	jdb.sessionCoordinatorMu.Unlock()
+	if c != nil {
+		if err := c.Register(jdb); err != nil {
+			log.Printf("JavDBActor session coordinator register warning: %v", err)
+		}
+	}
+}
+
+func (jdb *JavDBActor) getSessionCoordinator() *SessionCoordinator {
+	jdb.sessionCoordinatorMu.RLock()
+	defer jdb.sessionCoordinatorMu.RUnlock()
+	return jdb.sessionCoordinator
+}
+
+// CookieCloudBinding 实现 SessionTarget，返回当前标准化的 CookieCloud 与原站绑定信息。
+func (jdb *JavDBActor) CookieCloudBinding() (CookieCloudBinding, bool) {
+	jdb.cookieCloudMu.Lock()
+	defer jdb.cookieCloudMu.Unlock()
+	if jdb.cookieCloud == nil {
+		return CookieCloudBinding{}, false
+	}
+	origin := jdb.originBaseURL
+	if origin == "" {
+		origin = actorBaseURL
+	}
+	normalizedOrigin, err := normalizeOriginURL(origin)
+	if err != nil {
+		normalizedOrigin = "https://javdb.com"
+	}
+	return CookieCloudBinding{
+		Host:            jdb.cookieCloud.host,
+		UUID:            jdb.cookieCloud.uuid,
+		Password:        jdb.cookieCloud.password,
+		Origin:          normalizedOrigin,
+		RefreshInterval: jdb.cookieCloud.refreshInterval,
+		HTTPClient:      jdb.cookieCloudHTTPClientLocked(),
+	}, true
+}
+
+// ApplySessionSnapshot 实现 SessionTarget，将验证后的 Cookie 快照同步写入 Scraper 与 Fetcher Jar，
+// 并对上次存在而本次消失的受管 Cookie 写入过期删除条目。
+func (jdb *JavDBActor) ApplySessionSnapshot(snapshot SessionSnapshot) error {
+	if err := jdb.managedCookies.ApplySnapshot(jdb.SetCookies, snapshot); err != nil {
+		return err
+	}
+	jdb.cookieCloudMu.Lock()
+	jdb.cookieCloudLoaded = true
+	jdb.cookieCloudLastSuccess = snapshot.FetchedAt
+	if jdb.cookieCloudLastSuccess.IsZero() {
+		jdb.cookieCloudLastSuccess = time.Now()
+	}
+	jdb.cookieCloudLastFailure = time.Time{}
+	jdb.cookieCloudLastError = nil
+	jdb.cookieCloudFingerprint = snapshot.Fingerprint
+	jdb.cookieCloudDedicated = snapshot.Dedicated
+	jdb.cookieCloudExpiredFingerprint = ""
+	jdb.cookieCloudMu.Unlock()
+	return nil
+}
+
+// SessionGeneration 实现 SessionTarget，返回当前已应用的本地会话代次。
+func (jdb *JavDBActor) SessionGeneration() uint64 {
+	return jdb.managedCookies.Generation()
 }
 
 // SetCookies applies cookies to both scraper and fetcher.
@@ -273,22 +359,34 @@ func (jdb *JavDBActor) SetConfig(config provider.Config) error {
 		jdb.mirror = nil
 		jdb.mirrorMu.Unlock()
 	}
+	baseUpdated := false
 	if value, ok := configValue(config, "base_url", "javdb_base_url"); ok && value != "" {
 		base, err := normalizeJavDBBaseURL(value)
 		if err != nil {
 			return err
 		}
+		jdb.cookieCloudMu.Lock()
+		jdb.originBaseURL = base
+		jdb.cookieCloudMu.Unlock()
 		jdb.pageEndpoint = base + "actors/%s"
 		jdb.searchEndpoint = base + "search?f=actor&q=%s"
 		jdb.Scraper.SetHeaders(javDBDocumentHeaders(base))
 		jdb.Scraper.SetReferer(base)
 		jdb.Fetcher.SetHeaders(javDBImageHeaders(base))
 		jdb.Fetcher.SetReferer(base)
+		baseUpdated = true
 	}
 	host, hostSet := configValue(config, "cookiecloud_host", "cookie_cloud_host")
 	uuid, uuidSet := configValue(config, "cookiecloud_uuid", "cookie_cloud_uuid")
 	password, passwordSet := configValue(config, "cookiecloud_password", "cookie_cloud_password")
 	if !hostSet && !uuidSet && !passwordSet {
+		if baseUpdated {
+			if coord := jdb.getSessionCoordinator(); coord != nil {
+				if err := coord.Register(jdb); err != nil {
+					log.Printf("JavDBActor session coordinator re-register warning: %v", err)
+				}
+			}
+		}
 		return nil
 	}
 	if host == "" || uuid == "" || password == "" {
@@ -320,10 +418,21 @@ func (jdb *JavDBActor) SetConfig(config provider.Config) error {
 	}
 	jdb.cookieCloudLastAttempt = time.Time{}
 	jdb.cookieCloudLastSuccess = time.Time{}
+	jdb.cookieCloudLastFailure = time.Time{}
 	jdb.cookieCloudLoaded = false
 	jdb.cookieCloudLastError = nil
 	jdb.cookieCloudHTTPClient = nil
+	jdb.cookieCloudFingerprint = ""
+	jdb.cookieCloudDedicated = false
+	jdb.cookieCloudExpiredFingerprint = ""
 	jdb.cookieCloudMu.Unlock()
+	jdb.managedCookies.Reset()
+
+	if coord := jdb.getSessionCoordinator(); coord != nil {
+		if err := coord.Register(jdb); err != nil {
+			log.Printf("JavDBActor session coordinator re-register warning: %v", err)
+		}
+	}
 	return nil
 }
 
@@ -352,55 +461,168 @@ func (jdb *JavDBActor) cookieCloudHTTPClientLocked() *http.Client {
 	return jdb.cookieCloudHTTPClient
 }
 
-func (jdb *JavDBActor) ensureCookieCloudCookies() error {
-	jdb.cookieCloudMu.Lock()
-	defer jdb.cookieCloudMu.Unlock()
-	if jdb.cookieCloud == nil {
-		return nil
-	}
-	now := time.Now()
-	if jdb.cookieCloudLoaded && now.Sub(jdb.cookieCloudLastSuccess) < jdb.cookieCloud.refreshInterval {
-		return nil
-	}
-	if !jdb.cookieCloudLastAttempt.IsZero() && now.Sub(jdb.cookieCloudLastAttempt) < time.Minute {
-		if jdb.cookieCloudLoaded {
-			return nil
-		}
-		return jdb.cookieCloudLastError
-	}
+func (jdb *JavDBActor) refreshCookieCloudLocked(ctx context.Context, now time.Time, force bool) (*cookieCloudRefreshResult, error) {
 	jdb.cookieCloudLastAttempt = now
 	jdb.cookieCloud.httpClient = jdb.cookieCloudHTTPClientLocked()
-	cookies, err := jdb.cookieCloud.fetchCookies()
+	origin := jdb.originBaseURL
+	if origin == "" {
+		origin = actorBaseURL
+	}
+	snapshot, err := jdb.cookieCloud.fetchSnapshot(ctx, origin)
 	if err != nil {
-		jdb.cookieCloudLastError = err
-		if jdb.cookieCloudLoaded {
-			return nil
+		err = jdb.recordCookieCloudRefreshFailure(err)
+		if errors.Is(err, ErrCookieCloudCookiesExpired) && snapshot != nil && snapshot.Fingerprint != "" {
+			jdb.cookieCloudExpiredFingerprint = snapshot.Fingerprint
+			return &cookieCloudRefreshResult{
+				Generation:         jdb.managedCookies.Generation(),
+				Dedicated:          true,
+				ExpiredFingerprint: snapshot.Fingerprint,
+			}, err
 		}
-		return err
+		if !force && jdb.cookieCloudLoaded {
+			return &cookieCloudRefreshResult{
+				Generation:     jdb.managedCookies.Generation(),
+				Fingerprint:    jdb.cookieCloudFingerprint,
+				Dedicated:      jdb.cookieCloudDedicated,
+				ReusedExisting: true,
+			}, nil
+		}
+		return nil, err
 	}
-	if len(cookies) == 0 {
-		err = fmt.Errorf("CookieCloud contains no JavDB cookies")
-		jdb.cookieCloudLastError = err
-		return err
+	if snapshot == nil || len(snapshot.Cookies) == 0 {
+		err = jdb.recordCookieCloudRefreshFailure(fmt.Errorf("%w: CookieCloud contains no JavDB cookies", ErrCookieCloudUnavailable))
+		if !force && jdb.cookieCloudLoaded {
+			return &cookieCloudRefreshResult{
+				Generation:     jdb.managedCookies.Generation(),
+				Fingerprint:    jdb.cookieCloudFingerprint,
+				Dedicated:      jdb.cookieCloudDedicated,
+				ReusedExisting: true,
+			}, nil
+		}
+		return nil, err
 	}
-	for _, cookie := range cookies {
-		domain := strings.TrimPrefix(strings.ToLower(cookie.Domain), ".")
-		if domain == "" {
-			domain = "javdb.com"
+	nextGen := jdb.managedCookies.Generation() + 1
+	sessionSnap := SessionSnapshot{
+		Origin:      snapshot.Origin,
+		Fingerprint: snapshot.Fingerprint,
+		Generation:  nextGen,
+		Dedicated:   snapshot.Dedicated,
+		Cookies:     snapshot.Cookies,
+		HostOnly:    snapshot.HostOnly,
+		FetchedAt:   now,
+	}
+	if err = jdb.managedCookies.ApplySnapshot(jdb.SetCookies, sessionSnap); err != nil {
+		err = jdb.recordCookieCloudRefreshFailure(fmt.Errorf("apply CookieCloud cookies: %w", err))
+		if !force && jdb.cookieCloudLoaded {
+			return &cookieCloudRefreshResult{
+				Generation:     jdb.managedCookies.Generation(),
+				Fingerprint:    jdb.cookieCloudFingerprint,
+				Dedicated:      jdb.cookieCloudDedicated,
+				ReusedExisting: true,
+			}, nil
 		}
-		cookieURL := "https://" + domain + "/"
-		if err = jdb.SetCookies(cookieURL, []*http.Cookie{cookie}); err != nil {
-			jdb.cookieCloudLastError = fmt.Errorf("apply CookieCloud cookies: %w", err)
-			if jdb.cookieCloudLoaded {
-				return nil
-			}
-			return jdb.cookieCloudLastError
-		}
+		return nil, err
 	}
 	jdb.cookieCloudLoaded = true
 	jdb.cookieCloudLastSuccess = now
+	jdb.cookieCloudLastFailure = time.Time{}
 	jdb.cookieCloudLastError = nil
-	return nil
+	jdb.cookieCloudFingerprint = snapshot.Fingerprint
+	jdb.cookieCloudDedicated = snapshot.Dedicated
+	jdb.cookieCloudExpiredFingerprint = ""
+	return &cookieCloudRefreshResult{
+		Generation:  jdb.managedCookies.Generation(),
+		Fingerprint: snapshot.Fingerprint,
+		Dedicated:   snapshot.Dedicated,
+	}, nil
+}
+
+func (jdb *JavDBActor) recordCookieCloudRefreshFailure(err error) error {
+	jdb.cookieCloudLastFailure = time.Now()
+	jdb.cookieCloudLastError = err
+	return err
+}
+
+func (jdb *JavDBActor) ensureCookieCloudCookies() error {
+	if coord := jdb.getSessionCoordinator(); coord != nil {
+		_, err := coord.ensureCookieCloudCookies(context.Background())
+		return err
+	}
+	_, err := jdb.ensureLocalCookieCloud(context.Background())
+	return err
+}
+
+func (jdb *JavDBActor) isCookieCloudConfigured() bool {
+	jdb.cookieCloudMu.Lock()
+	defer jdb.cookieCloudMu.Unlock()
+	return jdb.cookieCloud != nil
+}
+
+func (jdb *JavDBActor) ensureLocalCookieCloud(ctx context.Context) (*cookieCloudRefreshResult, error) {
+	jdb.cookieCloudMu.Lock()
+	defer jdb.cookieCloudMu.Unlock()
+	if jdb.cookieCloud == nil {
+		return &cookieCloudRefreshResult{}, nil
+	}
+	now := time.Now()
+	if jdb.cookieCloudLoaded && now.Sub(jdb.cookieCloudLastSuccess) < jdb.cookieCloud.refreshInterval {
+		return &cookieCloudRefreshResult{
+			Generation:     jdb.managedCookies.Generation(),
+			Fingerprint:    jdb.cookieCloudFingerprint,
+			Dedicated:      jdb.cookieCloudDedicated,
+			ReusedExisting: true,
+		}, nil
+	}
+	if !jdb.cookieCloudLastAttempt.IsZero() && now.Sub(jdb.cookieCloudLastAttempt) < time.Minute {
+		if jdb.cookieCloudLoaded {
+			return &cookieCloudRefreshResult{
+				Generation:     jdb.managedCookies.Generation(),
+				Fingerprint:    jdb.cookieCloudFingerprint,
+				Dedicated:      jdb.cookieCloudDedicated,
+				ReusedExisting: true,
+			}, nil
+		}
+		if errors.Is(jdb.cookieCloudLastError, ErrCookieCloudCookiesExpired) {
+			return &cookieCloudRefreshResult{
+				Generation:         jdb.managedCookies.Generation(),
+				Dedicated:          true,
+				ExpiredFingerprint: jdb.cookieCloudExpiredFingerprint,
+			}, jdb.cookieCloudLastError
+		}
+		return nil, jdb.cookieCloudLastError
+	}
+	return jdb.refreshCookieCloudLocked(ctx, now, false)
+}
+
+func (jdb *JavDBActor) forceLocalCookieCloud(ctx context.Context, attemptStart time.Time) (*cookieCloudRefreshResult, error) {
+	jdb.cookieCloudMu.Lock()
+	defer jdb.cookieCloudMu.Unlock()
+	if jdb.cookieCloud == nil {
+		return nil, errors.New("CookieCloud is not configured")
+	}
+	if !attemptStart.IsZero() && jdb.cookieCloudLastSuccess.After(attemptStart) {
+		return &cookieCloudRefreshResult{
+			Generation:     jdb.managedCookies.Generation(),
+			Fingerprint:    jdb.cookieCloudFingerprint,
+			Dedicated:      jdb.cookieCloudDedicated,
+			ReusedExisting: true,
+		}, nil
+	}
+	if !jdb.cookieCloudLastFailure.IsZero() &&
+		((!attemptStart.IsZero() && jdb.cookieCloudLastFailure.After(attemptStart)) || time.Since(jdb.cookieCloudLastFailure) < 5*time.Second) {
+		if jdb.cookieCloudLastError != nil {
+			if errors.Is(jdb.cookieCloudLastError, ErrCookieCloudCookiesExpired) {
+				return &cookieCloudRefreshResult{
+					Generation:         jdb.managedCookies.Generation(),
+					Dedicated:          true,
+					ExpiredFingerprint: jdb.cookieCloudExpiredFingerprint,
+				}, jdb.cookieCloudLastError
+			}
+			return nil, jdb.cookieCloudLastError
+		}
+		return nil, errors.New("CookieCloud refresh recently failed")
+	}
+	return jdb.refreshCookieCloudLocked(ctx, time.Now(), true)
 }
 
 func (jdb *JavDBActor) NormalizeActorID(id string) string {
@@ -424,32 +646,49 @@ func (jdb *JavDBActor) ParseActorIDFromURL(rawURL string) (string, error) {
 }
 
 func (jdb *JavDBActor) GetActorInfoByID(id string) (*model.ActorInfo, error) {
+	return jdb.GetActorInfoByIDContext(context.Background(), id)
+}
+
+// GetActorInfoByIDContext 带上下文与总预算上限按演员 ID 获取详情，并接入共享会话恢复。
+func (jdb *JavDBActor) GetActorInfoByIDContext(ctx context.Context, id string) (*model.ActorInfo, error) {
 	endpoint := jdb.pageEndpoint
 	if endpoint == "" {
 		endpoint = actorPageURL
 	}
-	return jdb.GetActorInfoByURL(fmt.Sprintf(endpoint, id))
+	return jdb.GetActorInfoByURLContext(ctx, fmt.Sprintf(endpoint, id))
 }
 
-func (jdb *JavDBActor) GetActorInfoByURL(rawURL string) (info *model.ActorInfo, err error) {
+func (jdb *JavDBActor) GetActorInfoByURL(rawURL string) (*model.ActorInfo, error) {
+	return jdb.GetActorInfoByURLContext(context.Background(), rawURL)
+}
+
+// GetActorInfoByURLContext 带上下文与总预算上限获取演员详情，并接入共享会话恢复。
+func (jdb *JavDBActor) GetActorInfoByURLContext(ctx context.Context, rawURL string) (*model.ActorInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	id, err := jdb.ParseActorIDFromURL(rawURL)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if jdb.shouldUseMirror(rawURL) {
 		mirror, mirrorErr := jdb.getMirrorClient()
 		if mirrorErr == nil && mirror != nil {
-			info, mirrorErr = mirror.GetActorInfoByID(id)
-			if mirrorErr == nil && info != nil && info.ID == id && info.IsValid() {
+			info, lookupErr := mirror.GetActorInfoByID(id)
+			if lookupErr == nil && info != nil && info.ID == id && info.IsValid() {
 				return info, nil
 			}
-			if mirrorErr == nil {
+			if lookupErr == nil {
 				if info != nil && info.ID != id {
-					mirrorErr = ErrMirrorActorMismatch
+					lookupErr = ErrMirrorActorMismatch
 				} else {
-					mirrorErr = ErrMirrorInvalidResponse
+					lookupErr = ErrMirrorInvalidResponse
 				}
 			}
+			mirrorErr = lookupErr
 		}
 		if jdb.isMirrorOnly(rawURL) {
 			if mirrorErr != nil {
@@ -458,11 +697,13 @@ func (jdb *JavDBActor) GetActorInfoByURL(rawURL string) (info *model.ActorInfo, 
 			return nil, ErrMirrorActorNoResult
 		}
 	}
-	if err = jdb.ensureCookieCloudCookies(); err != nil {
-		return nil, err
-	}
+	return executeJavDBWithRecovery(ctx, jdb.getSessionCoordinator(), jdb, func(attemptCtx context.Context) (*model.ActorInfo, javDBAttemptOutcome) {
+		return jdb.getActorInfoByURLOnceContext(attemptCtx, id, rawURL)
+	})
+}
 
-	info = &model.ActorInfo{
+func (jdb *JavDBActor) getActorInfoByURLOnceContext(ctx context.Context, id, rawURL string) (*model.ActorInfo, javDBAttemptOutcome) {
+	info := &model.ActorInfo{
 		ID:       id,
 		Provider: jdb.Name(),
 		Homepage: rawURL,
@@ -471,6 +712,19 @@ func (jdb *JavDBActor) GetActorInfoByURL(rawURL string) (info *model.ActorInfo, 
 	}
 
 	c := jdb.ClonedCollector()
+	// 严禁在克隆 Collector 上调用 SetRequestTimeout（colly v2.3.0 共享 backend，会导致并发竞争）。
+	// 统一通过请求级 Collector.Context 控制超时与取消。
+	if ctx != nil {
+		c.Context = ctx
+	}
+
+	var inspection javDBResponseInspection
+	c.OnResponse(func(r *colly.Response) {
+		inspection = mergeJavDBInspection(inspection, inspectJavDBResponse(r, hasJavDBActorContent))
+	})
+	c.OnError(func(r *colly.Response, err error) {
+		inspection = mergeJavDBInspection(inspection, inspectJavDBResponse(r, hasJavDBActorContent))
+	})
 
 	// Extract Actor Name
 	c.OnXML(`//div[contains(@class,"actor-header")]//h2 | //div[contains(@class,"actor-section")]//h2 | //div[contains(@class,"article-header")]//h2 | //h2[contains(@class,"actor-name")] | //h2[contains(@class,"title")]`, func(e *colly.XMLElement) {
@@ -582,11 +836,26 @@ func (jdb *JavDBActor) GetActorInfoByURL(rawURL string) (info *model.ActorInfo, 
 		}
 	})
 
-	err = c.Visit(info.Homepage)
-	return
+	err := c.Visit(info.Homepage)
+	outcome := classifyJavDBAttemptError(inspection, err)
+	if outcome.Kind != javDBFailureNone || outcome.Err != nil {
+		return nil, outcome
+	}
+	return info, outcome
 }
 
-func (jdb *JavDBActor) SearchActor(keyword string) (results []*model.ActorSearchResult, err error) {
+func (jdb *JavDBActor) SearchActor(keyword string) ([]*model.ActorSearchResult, error) {
+	return jdb.SearchActorContext(context.Background(), keyword)
+}
+
+// SearchActorContext 带上下文与总预算上限搜索演员，并接入共享会话恢复。
+func (jdb *JavDBActor) SearchActorContext(ctx context.Context, keyword string) ([]*model.ActorSearchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if jdb.shouldUseMirror(jdb.searchEndpoint) {
 		mirror, mirrorErr := jdb.getMirrorClient()
 		if mirrorErr == nil && mirror != nil {
@@ -603,12 +872,26 @@ func (jdb *JavDBActor) SearchActor(keyword string) (results []*model.ActorSearch
 			return nil, nil
 		}
 	}
-	if err = jdb.ensureCookieCloudCookies(); err != nil {
-		return nil, err
+	return executeJavDBWithRecovery(ctx, jdb.getSessionCoordinator(), jdb, func(attemptCtx context.Context) ([]*model.ActorSearchResult, javDBAttemptOutcome) {
+		return jdb.searchActorOnceContext(attemptCtx, keyword)
+	})
+}
+
+func (jdb *JavDBActor) searchActorOnceContext(ctx context.Context, keyword string) ([]*model.ActorSearchResult, javDBAttemptOutcome) {
+	c := jdb.ClonedCollector()
+	if ctx != nil {
+		c.Context = ctx
 	}
 
-	c := jdb.ClonedCollector()
-	results = make([]*model.ActorSearchResult, 0)
+	var inspection javDBResponseInspection
+	c.OnResponse(func(r *colly.Response) {
+		inspection = mergeJavDBInspection(inspection, inspectJavDBResponse(r, hasJavDBActorContent))
+	})
+	c.OnError(func(r *colly.Response, err error) {
+		inspection = mergeJavDBInspection(inspection, inspectJavDBResponse(r, hasJavDBActorContent))
+	})
+
+	results := make([]*model.ActorSearchResult, 0)
 
 	c.OnXML(`//div[contains(@class,"actors")]//div[contains(@class,"box")] | //div[contains(@class,"actor-item")] | //div[contains(@class,"movie-list")]//div[contains(@class,"item")]/a[contains(@class,"box")] | //div[contains(@class,"grid")]//a[contains(@href,"/actors/")] | //a[contains(@href,"/actors/")]`, func(e *colly.XMLElement) {
 		if domNode, ok := e.DOM.(*html.Node); ok && isMaleActorNode(domNode) {
@@ -692,8 +975,12 @@ func (jdb *JavDBActor) SearchActor(keyword string) (results []*model.ActorSearch
 	if endpoint == "" {
 		endpoint = actorSearchURL
 	}
-	err = c.Visit(fmt.Sprintf(endpoint, url.QueryEscape(keyword)))
-	return
+	err := c.Visit(fmt.Sprintf(endpoint, url.QueryEscape(keyword)))
+	outcome := classifyJavDBAttemptError(inspection, err)
+	if outcome.Kind != javDBFailureNone || outcome.Err != nil {
+		return nil, outcome
+	}
+	return results, outcome
 }
 
 var (

@@ -1,6 +1,9 @@
 package engine
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"time"
 	"unicode"
@@ -9,6 +12,7 @@ import (
 
 	"github.com/metatube-community/metatube-sdk-go/model"
 	mt "github.com/metatube-community/metatube-sdk-go/provider"
+	"github.com/metatube-community/metatube-sdk-go/provider/javdb"
 )
 
 // AV-LEAGUE remains the source of truth for an actor record. JavDBActor is
@@ -26,6 +30,16 @@ const (
 // ambiguous match, or an unavailable JavDB provider leaves the primary
 // metadata untouched.
 func (e *Engine) enrichActorInfo(info *model.ActorInfo, force bool) bool {
+	return e.enrichActorInfoContext(context.Background(), info, force)
+}
+
+func (e *Engine) enrichActorInfoContext(ctx context.Context, info *model.ActorInfo, force bool) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
 	if info == nil || !strings.EqualFold(info.Provider, avLeagueActorProviderName) {
 		return false
 	}
@@ -45,6 +59,10 @@ func (e *Engine) enrichActorInfo(info *model.ActorInfo, force bool) bool {
 		return false
 	}
 
+	// 本轮可选补全共享同一 JavDB 恢复预算。
+	enrichCtx, cancel := e.withJavDBRecoveryBudget(ctx)
+	defer cancel()
+
 	// Search the canonical AV-LEAGUE name first, then its known aliases. A
 	// bounded list prevents a malformed page from causing many JavDB requests.
 	keywords := make([]string, 0, 1+len(info.Aliases))
@@ -54,6 +72,9 @@ func (e *Engine) enrichActorInfo(info *model.ActorInfo, force bool) bool {
 	for i, keyword := range keywords {
 		if i >= 5 {
 			break
+		}
+		if enrichCtx.Err() != nil {
+			return false
 		}
 		keyword = strings.TrimSpace(keyword)
 		key := normalizeActorName(keyword)
@@ -65,8 +86,20 @@ func (e *Engine) enrichActorInfo(info *model.ActorInfo, force bool) bool {
 		}
 		seenKeywords[key] = struct{}{}
 
-		results, searchErr := searcher.SearchActor(keyword)
+		var (
+			results   []*model.ActorSearchResult
+			searchErr error
+		)
+		if ctxSearcher, ok := provider.(actorSearcherContext); ok {
+			results, searchErr = ctxSearcher.SearchActorContext(enrichCtx, keyword)
+		} else {
+			results, searchErr = searcher.SearchActor(keyword)
+		}
 		if searchErr != nil {
+			// 会话恢复失败、熔断、限流、冷却或预算耗尽时立即停止本轮可选补全，保留已有主数据。
+			if isJavDBSessionRecoveryTerminalError(searchErr) {
+				return false
+			}
 			continue
 		}
 		candidate := uniqueMatchingActor(results, keywords)
@@ -76,6 +109,33 @@ func (e *Engine) enrichActorInfo(info *model.ActorInfo, force bool) bool {
 		return mergeActorSearchResult(info, candidate)
 	}
 	return false
+}
+
+func isJavDBSessionRecoveryTerminalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, context.Canceled),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, javdb.ErrLoginRequired),
+		errors.Is(err, javdb.ErrSessionInteractiveChallenge),
+		errors.Is(err, javdb.ErrSessionRateLimited),
+		errors.Is(err, javdb.ErrSessionCooldown),
+		errors.Is(err, javdb.ErrSessionCoordinatorClosed),
+		errors.Is(err, javdb.ErrSessionSyncDisabled),
+		errors.Is(err, javdb.ErrSessionBindingMismatch),
+		errors.Is(err, javdb.ErrCookieCloudUnavailable),
+		errors.Is(err, javdb.ErrCookieCloudDecryptFailed),
+		errors.Is(err, javdb.ErrCookieCloudOwnershipInvalid),
+		errors.Is(err, javdb.ErrCookieCloudFingerprintConflict),
+		errors.Is(err, javdb.ErrCookieCloudCookiesExpired):
+		return true
+	}
+	msg := err.Error()
+	return strings.EqualFold(msg, http.StatusText(http.StatusForbidden)) ||
+		strings.Contains(msg, "session recovery failed:") ||
+		strings.Contains(msg, "CookieCloud refresh failed:")
 }
 
 func (e *Engine) shouldAttemptActorEnrichment(info *model.ActorInfo) bool {

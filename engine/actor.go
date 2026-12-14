@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	goerr "errors"
 	"fmt"
 	"sort"
@@ -20,6 +21,18 @@ import (
 	"github.com/metatube-community/metatube-sdk-go/provider/gfriends"
 )
 
+type actorSearcherContext interface {
+	SearchActorContext(ctx context.Context, keyword string) ([]*model.ActorSearchResult, error)
+}
+
+type actorInfoByURLContext interface {
+	GetActorInfoByURLContext(ctx context.Context, rawURL string) (*model.ActorInfo, error)
+}
+
+type actorInfoByIDContext interface {
+	GetActorInfoByIDContext(ctx context.Context, id string) (*model.ActorInfo, error)
+}
+
 func (e *Engine) searchActorFromDB(keyword string, provider mt.Provider) (results []*model.ActorSearchResult, err error) {
 	var infos []*model.ActorInfo
 	if err = e.db.
@@ -37,7 +50,14 @@ func (e *Engine) searchActorFromDB(keyword string, provider mt.Provider) (result
 }
 
 func (e *Engine) searchActor(keyword string, provider mt.Provider, fallback bool) ([]*model.ActorSearchResult, error) {
-	innerSearch := func(keyword string) (results []*model.ActorSearchResult, err error) {
+	return e.searchActorContext(context.Background(), keyword, provider, fallback)
+}
+
+func (e *Engine) searchActorContext(ctx context.Context, keyword string, provider mt.Provider, fallback bool) ([]*model.ActorSearchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	innerSearch := func(searchCtx context.Context, keyword string) (results []*model.ActorSearchResult, err error) {
 		if provider.Name() == gfriends.Name {
 			return provider.(mt.ActorSearcher).SearchActor(keyword)
 		}
@@ -78,6 +98,9 @@ func (e *Engine) searchActor(keyword string, provider mt.Provider, fallback bool
 					}
 				}()
 			}
+			if ctxSearcher, ok := provider.(actorSearcherContext); ok {
+				return ctxSearcher.SearchActorContext(searchCtx, keyword)
+			}
 			return searcher.SearchActor(keyword)
 		}
 		// All providers should implement the ActorSearcher interface.
@@ -87,24 +110,40 @@ func (e *Engine) searchActor(keyword string, provider mt.Provider, fallback bool
 	if len(names) == 0 {
 		return nil, mt.ErrInvalidKeyword
 	}
+
+	searchCtx := ctx
+	var cancel context.CancelFunc
+	if provider.Name() == javDBActorProviderName {
+		// 演员多关键词搜索共享同一 JavDB 恢复预算。
+		searchCtx, cancel = e.withJavDBRecoveryBudget(ctx)
+		defer cancel()
+	}
+
 	var (
 		results []*model.ActorSearchResult
 		errors  []error
 	)
 	for _, name := range names {
-		innerResults, innerErr := innerSearch(name)
+		if err := searchCtx.Err(); err != nil {
+			errors = append(errors, err)
+			break
+		}
+		innerResults, innerErr := innerSearch(searchCtx, name)
 		if innerErr != nil &&
 			// ignore InfoNotFound error.
 			!goerr.Is(innerErr, mt.ErrInfoNotFound) {
 			// add error to chain and handle it later.
 			errors = append(errors, innerErr)
+			if provider.Name() == javDBActorProviderName && isJavDBSessionRecoveryTerminalError(innerErr) {
+				break
+			}
 			continue
 		}
 		results = append(results, innerResults...)
 	}
 	if len(results) == 0 {
 		if len(errors) > 0 {
-			return nil, fmt.Errorf("search errors: %v", errors)
+			return nil, fmt.Errorf("search errors: %w", goerr.Join(errors...))
 		}
 		return nil, mt.ErrInfoNotFound
 	}
@@ -112,14 +151,28 @@ func (e *Engine) searchActor(keyword string, provider mt.Provider, fallback bool
 }
 
 func (e *Engine) SearchActor(keyword, name string, fallback bool) ([]*model.ActorSearchResult, error) {
+	return e.SearchActorContext(context.Background(), keyword, name, fallback)
+}
+
+func (e *Engine) SearchActorContext(ctx context.Context, keyword, name string, fallback bool) ([]*model.ActorSearchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	provider, err := e.GetActorProviderByName(name)
 	if err != nil {
 		return nil, err
 	}
-	return e.searchActor(keyword, provider, fallback)
+	return e.searchActorContext(ctx, keyword, provider, fallback)
 }
 
-func (e *Engine) SearchActorAll(keyword string, fallback bool) (results []*model.ActorSearchResult, err error) {
+func (e *Engine) SearchActorAll(keyword string, fallback bool) ([]*model.ActorSearchResult, error) {
+	return e.SearchActorAllContext(context.Background(), keyword, fallback)
+}
+
+func (e *Engine) SearchActorAllContext(ctx context.Context, keyword string, fallback bool) (results []*model.ActorSearchResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var (
 		mu sync.Mutex
 		wg sync.WaitGroup
@@ -128,7 +181,7 @@ func (e *Engine) SearchActorAll(keyword string, fallback bool) (results []*model
 		wg.Add(1)
 		go func(provider mt.ActorProvider) {
 			defer wg.Done()
-			if innerResults, innerErr := e.searchActor(keyword, provider, fallback); innerErr == nil {
+			if innerResults, innerErr := e.searchActorContext(ctx, keyword, provider, fallback); innerErr == nil {
 				for _, result := range innerResults {
 					if result.IsValid() /* validation check */ {
 						mu.Lock()
@@ -158,6 +211,13 @@ func (e *Engine) getActorInfoFromDB(provider mt.ActorProvider, id string) (*mode
 }
 
 func (e *Engine) getActorInfoWithCallback(provider mt.ActorProvider, id string, lazy bool, callback func() (*model.ActorInfo, error)) (info *model.ActorInfo, err error) {
+	return e.getActorInfoWithCallbackContext(context.Background(), provider, id, lazy, callback)
+}
+
+func (e *Engine) getActorInfoWithCallbackContext(ctx context.Context, provider mt.ActorProvider, id string, lazy bool, callback func() (*model.ActorInfo, error)) (info *model.ActorInfo, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer func() {
 		// metadata validation check.
 		if err == nil && (info == nil || !info.IsValid()) {
@@ -178,7 +238,7 @@ func (e *Engine) getActorInfoWithCallback(provider mt.ActorProvider, id string, 
 	// Query DB first (by id).
 	if lazy {
 		if info, err = e.getActorInfoFromDB(provider, id); err == nil && info.IsValid() {
-			if e.enrichActorInfo(info, false) {
+			if e.enrichActorInfoContext(ctx, info, false) {
 				// Keep the primary provider identity and persist only the merged
 				// actor fields. Gfriends image injection remains response-only.
 				e.db.Clauses(clause.OnConflict{
@@ -202,29 +262,53 @@ func (e *Engine) getActorInfoWithCallback(provider mt.ActorProvider, id string, 
 		// A forced/fresh fetch always retries the supplement provider. This is
 		// what makes a metadata refresh pick up newly available JavDB aliases
 		// or images.
-		e.enrichActorInfo(info, true)
+		e.enrichActorInfoContext(ctx, info, true)
 	}
 	return
 }
 
 func (e *Engine) getActorInfoByProviderID(provider mt.ActorProvider, id string, lazy bool) (*model.ActorInfo, error) {
+	return e.getActorInfoByProviderIDContext(context.Background(), provider, id, lazy)
+}
+
+func (e *Engine) getActorInfoByProviderIDContext(ctx context.Context, provider mt.ActorProvider, id string, lazy bool) (*model.ActorInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if id = provider.NormalizeActorID(id); id == "" {
 		return nil, mt.ErrInvalidID
 	}
-	return e.getActorInfoWithCallback(provider, id, lazy, func() (*model.ActorInfo, error) {
+	return e.getActorInfoWithCallbackContext(ctx, provider, id, lazy, func() (*model.ActorInfo, error) {
+		if ctxProvider, ok := provider.(actorInfoByIDContext); ok {
+			return ctxProvider.GetActorInfoByIDContext(ctx, id)
+		}
 		return provider.GetActorInfoByID(id)
 	})
 }
 
 func (e *Engine) GetActorInfoByProviderID(pid providerid.ProviderID, lazy bool) (*model.ActorInfo, error) {
+	return e.GetActorInfoByProviderIDContext(context.Background(), pid, lazy)
+}
+
+func (e *Engine) GetActorInfoByProviderIDContext(ctx context.Context, pid providerid.ProviderID, lazy bool) (*model.ActorInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	provider, err := e.GetActorProviderByName(pid.Provider)
 	if err != nil {
 		return nil, err
 	}
-	return e.getActorInfoByProviderID(provider, pid.ID, lazy)
+	return e.getActorInfoByProviderIDContext(ctx, provider, pid.ID, lazy)
 }
 
 func (e *Engine) getActorInfoByProviderURL(provider mt.ActorProvider, rawURL string, lazy bool) (*model.ActorInfo, error) {
+	return e.getActorInfoByProviderURLContext(context.Background(), provider, rawURL, lazy)
+}
+
+func (e *Engine) getActorInfoByProviderURLContext(ctx context.Context, provider mt.ActorProvider, rawURL string, lazy bool) (*model.ActorInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	id, err := provider.ParseActorIDFromURL(rawURL)
 	switch {
 	case err != nil:
@@ -232,15 +316,25 @@ func (e *Engine) getActorInfoByProviderURL(provider mt.ActorProvider, rawURL str
 	case id == "":
 		return nil, mt.ErrInvalidURL
 	}
-	return e.getActorInfoWithCallback(provider, id, lazy, func() (*model.ActorInfo, error) {
+	return e.getActorInfoWithCallbackContext(ctx, provider, id, lazy, func() (*model.ActorInfo, error) {
+		if ctxProvider, ok := provider.(actorInfoByURLContext); ok {
+			return ctxProvider.GetActorInfoByURLContext(ctx, rawURL)
+		}
 		return provider.GetActorInfoByURL(rawURL)
 	})
 }
 
 func (e *Engine) GetActorInfoByURL(rawURL string, lazy bool) (*model.ActorInfo, error) {
+	return e.GetActorInfoByURLContext(context.Background(), rawURL, lazy)
+}
+
+func (e *Engine) GetActorInfoByURLContext(ctx context.Context, rawURL string, lazy bool) (*model.ActorInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	provider, err := e.GetActorProviderByURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	return e.getActorInfoByProviderURL(provider, rawURL, lazy)
+	return e.getActorInfoByProviderURLContext(ctx, provider, rawURL, lazy)
 }

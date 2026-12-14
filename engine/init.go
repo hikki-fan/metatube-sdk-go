@@ -1,11 +1,14 @@
 package engine
 
 import (
+	"errors"
 	"log"
 	"os"
 
 	"github.com/metatube-community/metatube-sdk-go/common/fetch"
+	"github.com/metatube-community/metatube-sdk-go/internal/envconfig"
 	mt "github.com/metatube-community/metatube-sdk-go/provider"
+	"github.com/metatube-community/metatube-sdk-go/provider/javdb"
 )
 
 func (e *Engine) init() *Engine {
@@ -13,6 +16,7 @@ func (e *Engine) init() *Engine {
 	e.initFetcher()
 	e.initActorProviders()
 	e.initMovieProviders()
+	e.initJavDBSessionRecovery()
 	return e
 }
 
@@ -118,5 +122,103 @@ func (e *Engine) applyProviderConfig(providerType string, provider mt.Provider, 
 		if err := s.SetConfig(config); err != nil {
 			e.logger.Fatalf("Set %s provider config for %s: %v", providerType, provider.Name(), err)
 		}
+	}
+}
+
+type javdbSessionCoordinatorBinder interface {
+	javdb.SessionTarget
+	SetSessionCoordinator(*javdb.SessionCoordinator)
+}
+
+func (e *Engine) initJavDBSessionRecovery() {
+	var targets []javdbSessionCoordinatorBinder
+	if movieProvider, ok := e.movieProviders.Get(javdb.Name); ok {
+		if target, ok := movieProvider.(javdbSessionCoordinatorBinder); ok {
+			targets = append(targets, target)
+		}
+	}
+	if actorProvider, ok := e.actorProviders.Get(javdb.ActorProviderName); ok {
+		if target, ok := actorProvider.(javdbSessionCoordinatorBinder); ok {
+			targets = append(targets, target)
+		}
+	}
+
+	bindTargets := func(coord *javdb.SessionCoordinator) error {
+		for _, t := range targets {
+			if err := coord.Register(t); err != nil {
+				return err
+			}
+		}
+		for _, t := range targets {
+			t.SetSessionCoordinator(coord)
+		}
+		return nil
+	}
+
+	fallbackLocalCoordinator := func() {
+		localCoord, err := javdb.NewSessionCoordinator(javdb.SessionRecoveryConfig{
+			RecoveryWait:   e.javdbSessionConfig.RecoveryWait,
+			RecoveryBudget: e.javdbSessionConfig.RecoveryBudget,
+		})
+		if err != nil {
+			return
+		}
+		if err := bindTargets(localCoord); err != nil {
+			localCoord.Close()
+			e.logger.Printf("JavDB local session coordinator binding skipped: %s", sanitizeJavDBConfigError(err))
+			return
+		}
+		e.javdbSessionCoordinator = localCoord
+	}
+
+	if e.javdbSessionConfigErr != nil {
+		e.logger.Printf("JavDB remote session recovery disabled due to configuration error: %s", sanitizeJavDBConfigError(e.javdbSessionConfigErr))
+		e.javdbSessionStatus = JavDBSessionRecoveryConfigError
+		fallbackLocalCoordinator()
+		return
+	}
+
+	coord, err := javdb.NewSessionCoordinator(e.javdbSessionConfig)
+	if err != nil {
+		e.logger.Printf("JavDB remote session recovery disabled due to configuration error: %s", sanitizeJavDBConfigError(err))
+		e.javdbSessionStatus = JavDBSessionRecoveryConfigError
+		fallbackLocalCoordinator()
+		return
+	}
+
+	if err := bindTargets(coord); err != nil {
+		e.logger.Printf("JavDB session recovery disabled due to target binding conflict: %s", sanitizeJavDBConfigError(err))
+		remoteRequested := coord.Enabled()
+		coord.Close()
+		e.javdbSessionCoordinator = nil
+		if remoteRequested {
+			e.javdbSessionStatus = JavDBSessionRecoveryConfigError
+		} else {
+			e.javdbSessionStatus = JavDBSessionRecoveryDisabled
+		}
+		return
+	}
+
+	e.javdbSessionCoordinator = coord
+	if coord.Enabled() {
+		e.javdbSessionStatus = JavDBSessionRecoveryEnabled
+	} else {
+		e.javdbSessionStatus = JavDBSessionRecoveryDisabled
+	}
+}
+
+func sanitizeJavDBConfigError(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, envconfig.ErrJavDBSessionConfigInvalid):
+		return err.Error()
+	case errors.Is(err, javdb.ErrSessionConfigInvalid):
+		return err.Error()
+	case errors.Is(err, javdb.ErrSessionBindingMismatch):
+		return javdb.ErrSessionBindingMismatch.Error()
+	default:
+		return "invalid session recovery configuration"
 	}
 }
