@@ -294,8 +294,94 @@ func TestMovieImageFallbackRequiresMatchingProviderIdentity(t *testing.T) {
 	_, err := app.getMovieImageWithFallback(
 		provider,
 		providerid.ProviderID{Provider: "DifferentProvider", ID: "OpaqueID"},
-		mirrorURL, 0, 0.5, false,
+		[]string{mirrorURL}, 0, 0.5, false,
 	)
 	require.Error(t, err)
 	assert.Equal(t, 0, int(provider.fallbacks.Load()))
+}
+
+type javDBCoverProvider struct{ *imageFallbackMovieProvider }
+
+func (*javDBCoverProvider) Name() string { return "JavDB" }
+
+func TestJavDBDefaultCoverPriority(t *testing.T) {
+	const (
+		origin = "https://c0.jdbstatic.com/covers/ab/Ab3D.jpg"
+		first  = "https://tp.mllsh.com/rhe951l4q/covers/ab/Ab3D.jpg"
+		second = "https://tp.spfcas.com/rhe951l4q/covers/ab/Ab3D.jpg"
+	)
+	pid := providerid.ProviderID{Provider: "javdb", ID: "Ab3D"}
+	movie := cacheMovie(pid.ID, "ABC-123")
+	movie.CoverURL = origin
+	clean := encodeJavDBEngineTestImage(makeJPEG(t, 80, 60), 0x31)
+	p := &javDBCoverProvider{&imageFallbackMovieProvider{
+		responses: map[string][]byte{first: clean, second: clean, origin: makeJPEG(t, 64, 48)},
+	}}
+	app := newImageFallbackEngine(t, p, movie)
+	poster, err := app.GetMoviePrimaryImage(pid, -1, 1)
+	require.NoError(t, err)
+	assert.Equal(t, image.Rect(40, 0, 80, 60), poster.Bounds())
+	_, err = app.GetMovieThumbImage(pid)
+	require.NoError(t, err)
+	_, err = app.GetMovieBackdropImage(pid)
+	require.NoError(t, err)
+	assert.Equal(t, []string{first, first, first}, p.fetches)
+
+	p.fetches = nil
+	p.responses[first] = []byte("invalid image")
+	img, err := app.GetMovieBackdropImage(pid)
+	require.NoError(t, err)
+	assert.Equal(t, 80, img.Bounds().Dx())
+	assert.Equal(t, []string{first, second}, p.fetches)
+
+	p.fetches = nil
+	delete(p.responses, second)
+	img, err = app.GetMovieBackdropImage(pid)
+	require.NoError(t, err)
+	assert.Equal(t, 64, img.Bounds().Dx())
+	assert.Equal(t, []string{first, second, origin}, p.fetches)
+	assert.Zero(t, p.fallbacks.Load())
+
+	p.fetches = nil
+	_, err = app.GetMovieImageByURL(pid, origin, 0, 0, false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{origin}, p.fetches)
+
+	p.fetches = nil
+	delete(p.responses, origin)
+	p.fallbackURLs = []string{origin, first, second, "https://images.example/backup.jpg"}
+	p.responses[p.fallbackURLs[3]] = makeJPEG(t, 50, 50)
+	_, err = app.GetMovieBackdropImage(pid)
+	require.NoError(t, err)
+	assert.Equal(t, []string{first, second, origin, p.fallbackURLs[3]}, p.fetches)
+	assert.EqualValues(t, 1, p.fallbacks.Load())
+}
+
+func TestJavDBDefaultCoverIdentity(t *testing.T) {
+	pid := providerid.ProviderID{Provider: "JavDB", ID: "Ab3D"}
+	const (
+		origin = "https://c0.jdbstatic.com/covers/ab/Ab3D.jpg"
+		first  = "https://tp.mllsh.com/rhe951l4q/covers/ab/Ab3D.jpg"
+		second = "https://tp.spfcas.com/rhe951l4q/covers/ab/Ab3D.jpg"
+	)
+	assert.Equal(t, []string{first, second}, defaultMovieImageURLs(pid, first))
+	assert.Equal(t, []string{second, first}, defaultMovieImageURLs(pid, second))
+	signed := origin + "?version=123"
+	assert.Equal(t, []string{first, second, signed}, defaultMovieImageURLs(pid, signed))
+	for _, other := range []string{
+		"https://c0.jdbstatic.com/covers/ab/ab3D.jpg",
+		"https://c0.jdbstatic.com/samples/ab/Ab3D.jpg",
+		"https://c0.jdbstatic.com.example/covers/ab/Ab3D.jpg",
+		"https://user@c0.jdbstatic.com/covers/ab/Ab3D.jpg",
+		"https://c0.jdbstatic.com/images/placeholder.jpg",
+	} {
+		assert.Equal(t, []string{other}, defaultMovieImageURLs(pid, other))
+	}
+	for _, other := range []providerid.ProviderID{
+		{Provider: "Other", ID: "Ab3D"},
+		{Provider: "JavDB", ID: "a"},
+		{Provider: "JavDB", ID: "../Ab3D"},
+	} {
+		assert.Equal(t, []string{origin}, defaultMovieImageURLs(other, origin))
+	}
 }

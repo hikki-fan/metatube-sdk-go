@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/metatube-community/metatube-sdk-go/common/number"
@@ -52,7 +53,7 @@ func (e *Engine) GetMoviePrimaryImage(pid providerid.ProviderID, ratio, pos floa
 		auto = number.RequiresFaceDetection(info.Number)
 	}
 	provider := e.MustGetMovieProviderByName(pid.Provider)
-	return e.getMovieImageWithFallback(provider, pid, url, ratio, pos, auto)
+	return e.getMovieImageWithFallback(provider, pid, defaultMovieImageURLs(pid, url), ratio, pos, auto)
 }
 
 func (e *Engine) GetMovieThumbImage(pid providerid.ProviderID) (image.Image, error) {
@@ -61,7 +62,7 @@ func (e *Engine) GetMovieThumbImage(pid providerid.ProviderID) (image.Image, err
 		return nil, err
 	}
 	provider := e.MustGetMovieProviderByName(pid.Provider)
-	return e.getMovieImageWithFallback(provider, pid, url,
+	return e.getMovieImageWithFallback(provider, pid, defaultMovieImageURLs(pid, url),
 		R.ThumbImageRatio, defaultMovieThumbImagePosition, false)
 }
 
@@ -71,7 +72,7 @@ func (e *Engine) GetMovieBackdropImage(pid providerid.ProviderID) (image.Image, 
 		return nil, err
 	}
 	provider := e.MustGetMovieProviderByName(pid.Provider)
-	return e.getMovieImageWithFallback(provider, pid, url,
+	return e.getMovieImageWithFallback(provider, pid, defaultMovieImageURLs(pid, url),
 		R.BackdropImageRatio, defaultMovieBackdropImagePosition, false)
 }
 
@@ -82,13 +83,45 @@ func (e *Engine) GetMovieImageByURL(pid providerid.ProviderID, url string, ratio
 	if err != nil {
 		return nil, err
 	}
-	return e.getMovieImageWithFallback(provider, pid, url, ratio, pos, auto)
+	return e.getMovieImageWithFallback(provider, pid, []string{url}, ratio, pos, auto)
 }
 
-func (e *Engine) getMovieImageWithFallback(provider mt.MovieProvider, pid providerid.ProviderID, rawURL string, ratio, pos float64, auto bool) (image.Image, error) {
-	img, imageErr := e.GetImageByURL(provider, rawURL, ratio, pos, auto)
-	if imageErr == nil {
-		return img, nil
+var javDBCoverID = regexp.MustCompile(`^[a-zA-Z0-9]{2,}$`)
+
+// Only canonical covers have equivalent, watermark-free CDN paths. The bucket
+// is lowercase, but the filename is the case-sensitive JavDB movie ID.
+func defaultMovieImageURLs(pid providerid.ProviderID, rawURL string) []string {
+	if !strings.EqualFold(pid.Provider, "JavDB") || !javDBCoverID.MatchString(pid.ID) {
+		return []string{rawURL}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return []string{rawURL}
+	}
+	path := "/covers/" + strings.ToLower(pid.ID[:2]) + "/" + pid.ID + ".jpg"
+	cdnPath := "/rhe951l4q" + path
+	primary := "https://tp.mllsh.com" + cdnPath
+	secondary := "https://tp.spfcas.com" + cdnPath
+	switch {
+	case strings.EqualFold(u.Host, "c0.jdbstatic.com") && u.EscapedPath() == path:
+		return []string{primary, secondary, rawURL}
+	case strings.EqualFold(u.Host, "tp.mllsh.com") && u.EscapedPath() == cdnPath:
+		return []string{rawURL, secondary}
+	case strings.EqualFold(u.Host, "tp.spfcas.com") && u.EscapedPath() == cdnPath:
+		return []string{rawURL, primary}
+	default:
+		return []string{rawURL}
+	}
+}
+
+func (e *Engine) getMovieImageWithFallback(provider mt.MovieProvider, pid providerid.ProviderID, urls []string, ratio, pos float64, auto bool) (image.Image, error) {
+	var imageErr error
+	for _, candidate := range urls {
+		img, err := e.GetImageByURL(provider, candidate, ratio, pos, auto)
+		if err == nil {
+			return img, nil
+		}
+		imageErr = err
 	}
 	fallbackProvider, ok := provider.(mt.MovieImageFallbackProvider)
 	if !ok || !strings.EqualFold(provider.Name(), pid.Provider) {
@@ -98,14 +131,17 @@ func (e *Engine) getMovieImageWithFallback(provider mt.MovieProvider, pid provid
 	if id == "" {
 		return nil, imageErr
 	}
-	urls, fallbackErr := fallbackProvider.GetMovieImageFallbackURLsByID(id)
+	fallbackURLs, fallbackErr := fallbackProvider.GetMovieImageFallbackURLsByID(id)
 	if fallbackErr != nil {
 		return nil, fmt.Errorf("%w (movie image fallback failed: %v)", imageErr, fallbackErr)
 	}
 
-	seen := map[string]struct{}{strings.TrimSpace(rawURL): {}}
+	seen := make(map[string]struct{}, len(urls))
+	for _, tried := range urls {
+		seen[strings.TrimSpace(tried)] = struct{}{}
+	}
 	attempts := 0
-	for _, candidate := range urls {
+	for _, candidate := range fallbackURLs {
 		candidate = strings.TrimSpace(candidate)
 		if candidate == "" {
 			continue
