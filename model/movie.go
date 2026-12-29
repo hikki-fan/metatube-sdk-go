@@ -1,6 +1,8 @@
 package model
 
 import (
+	"time"
+
 	"github.com/lib/pq"
 	"gorm.io/datatypes"
 )
@@ -68,7 +70,18 @@ func (m *MovieReviewDetail) IsValid() bool {
 	return m.Author != "" && m.Comment != ""
 }
 
+// ActorRef identifies a credited performer in the originating provider.
+type ActorRef struct {
+	Provider string `json:"provider"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	ImageURL string `json:"image_url,omitempty"`
+}
+
 type MovieInfo struct {
+	ActorRefs     []ActorRef `json:"actor_refs,omitempty" gorm:"serializer:json;type:text"`
+	CastCheckedAt *time.Time `json:"-"`
+
 	ID       string `json:"id" gorm:"primaryKey"`
 	Number   string `json:"number"`
 	Title    string `json:"title"`

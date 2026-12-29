@@ -21,6 +21,7 @@ func (e *Engine) DBAutoMigrate(v bool) error {
 	return e.db.AutoMigrate(
 		&model.MovieInfo{},
 		&model.ActorInfo{},
+		&model.ActorSupplement{},
 		&model.MovieReviewInfo{},
 	)
 }

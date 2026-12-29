@@ -4,6 +4,7 @@ import (
 	goflag "flag"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -25,7 +26,9 @@ var Config = &struct {
 	DSN   string
 
 	// engine config
-	RequestTimeout time.Duration
+	RequestTimeout           time.Duration
+	DisabledActorSupplements string
+	BitfanSites              string
 
 	// database config
 	DBMaxIdleConns int
@@ -50,6 +53,8 @@ func init() {
 	flag.StringVar(&Config.Token, "token", "", "Token to access server")
 	flag.StringVar(&Config.DSN, "dsn", "", "Database Service Name")
 	flag.DurationVar(&Config.RequestTimeout, "request-timeout", engine.DefaultRequestTimeout, "Timeout per request")
+	flag.StringVar(&Config.DisabledActorSupplements, "disabled-actor-supplements", "", "Comma-separated actor supplements to disable")
+	flag.StringVar(&Config.BitfanSites, "bitfan-sites", "", "Public Bitfan site roots, separated by commas (JavDBActor ID=https://club.bitfan.id/)")
 	flag.IntVar(&Config.DBMaxIdleConns, "db-max-idle-conns", 0, "Database max idle connections")
 	flag.IntVar(&Config.DBMaxOpenConns, "db-max-open-conns", 0, "Database max open connections")
 	flag.BoolVar(&Config.DBAutoMigrate, "db-auto-migrate", false, "Database auto migration")
@@ -71,7 +76,12 @@ func Router(names ...string) *gin.Engine {
 	}
 
 	// engine options
-	var opts []engine.Option
+	opts := []engine.Option{engine.WithActorProfiles(nil, strings.Split(Config.BitfanSites, ",")...)}
+	for _, name := range strings.Split(Config.DisabledActorSupplements, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			opts = append(opts, engine.WithoutActorSupplement(name))
+		}
+	}
 
 	// timeout must >= 1 second
 	if Config.RequestTimeout >= time.Second {

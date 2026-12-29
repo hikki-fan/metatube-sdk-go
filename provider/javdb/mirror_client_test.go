@@ -1,6 +1,7 @@
 package javdb
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -95,6 +96,8 @@ func TestMirrorClientMapsDetailAndUsesIsolatedSignedRequest(t *testing.T) {
 	assert.Equal(t, "publisher", info.Label)
 	assert.Equal(t, "series", info.Series)
 	assert.Equal(t, []string{"二宮ナナ"}, []string(info.Actors))
+	require.Len(t, info.ActorRefs, 1)
+	assert.Equal(t, "female", info.ActorRefs[0].ID)
 	assert.Equal(t, []string{"痴女", "企划"}, []string(info.Genres))
 	assert.Equal(t, []string{"https://images.example/preview-large.jpg"}, []string(info.PreviewImages))
 	assert.True(t, info.IsValid())
@@ -789,4 +792,27 @@ func TestMirrorClientSearchWesternFourDigitYearFallback(t *testing.T) {
 		}
 		assert.Equal(t, []string{"ABP-123", "FC2-3972042", "080114_01"}, searchQueries)
 	})
+}
+
+func TestCastMirrorNameDiscoveryDoesNotRelaxExactSearch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/v2/search", r.URL.Path)
+		assert.Equal(t, "movie", r.URL.Query().Get("type"))
+		mock := []map[string]any{mirrorTestMovie("MkD", "ABC-111", 0), mirrorTestMovie("mkD", "ABC-222", 0), mirrorTestMovie("../bad", "ABC-333", 0)}
+		mirrorTestWriteJSON(w, map[string]any{"success": 1, "data": map[string]any{"movies": mock}})
+	}))
+	defer server.Close()
+	mirror, err := newMirrorClient(server.URL+"/api", "", time.Second)
+	require.NoError(t, err)
+	j := New()
+	j.setMirrorClient(mirror)
+	j.SetMirrorEnabled(true)
+	hits, err := j.SearchCastCandidatesContext(context.Background(), "fixture")
+	require.NoError(t, err)
+	require.Len(t, hits, 2)
+	require.Equal(t, "MkD", hits[0].ID)
+	require.Equal(t, "mkD", hits[1].ID)
+	exact, err := mirror.SearchMovie("ABC-999")
+	require.NoError(t, err)
+	require.Empty(t, exact)
 }

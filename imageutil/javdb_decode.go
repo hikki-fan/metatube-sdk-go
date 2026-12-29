@@ -17,27 +17,36 @@ const (
 // remaining bytes are a JPEG or PNG payload XORed with that key. Unencoded images use
 // the normal decoder unchanged.
 func DecodeJavDB(r io.Reader) (image.Image, string, error) {
+	plain, err := JavDBImageReader(r)
+	if err != nil {
+		return nil, "", err
+	}
+	return Decode(plain)
+}
+
+// JavDBImageReader exposes the plain stream for size checks before full decoding.
+func JavDBImageReader(r io.Reader) (io.Reader, error) {
 	buffered := bufio.NewReader(r)
 	header, err := buffered.Peek(javDBEncodedHeaderSize)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return Decode(buffered)
+			return buffered, nil
 		}
-		return nil, "", err
+		return nil, err
 	}
 
 	if isJavDBImageHeader(header, 0) {
-		return Decode(buffered)
+		return buffered, nil
 	}
 
 	key := header[0]
 	if !isJavDBImageHeader(header[1:], key) {
-		return Decode(buffered)
+		return buffered, nil
 	}
 	if _, err := buffered.Discard(1); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return Decode(&javDBXORReader{reader: buffered, key: key})
+	return &javDBXORReader{reader: buffered, key: key}, nil
 }
 
 func isJavDBImageHeader(header []byte, key byte) bool {

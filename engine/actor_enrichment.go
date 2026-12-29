@@ -34,29 +34,34 @@ func (e *Engine) enrichActorInfo(info *model.ActorInfo, force bool) bool {
 }
 
 func (e *Engine) enrichActorInfoContext(ctx context.Context, info *model.ActorInfo, force bool) bool {
+	result, err := e.findJavDBSupplement(ctx, info, force)
+	return err == nil && result != nil && mergeActorSearchResult(info, result)
+}
+
+func (e *Engine) findJavDBSupplement(ctx context.Context, info *model.ActorInfo, force bool) (*model.ActorSearchResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return false
+		return nil, nil
 	}
 	if info == nil || !strings.EqualFold(info.Provider, avLeagueActorProviderName) {
-		return false
+		return nil, nil
 	}
 
 	provider, err := e.GetActorProviderByName(javDBActorProviderName)
 	if err != nil {
-		return false
+		return nil, nil
 	}
 	searcher, ok := provider.(mt.ActorSearcher)
 	if !ok {
-		return false
+		return nil, nil
 	}
 
 	if force {
 		e.recordActorEnrichmentAttempt(info)
 	} else if !e.shouldAttemptActorEnrichment(info) {
-		return false
+		return nil, nil
 	}
 
 	// 本轮可选补全共享同一 JavDB 恢复预算。
@@ -74,7 +79,7 @@ func (e *Engine) enrichActorInfoContext(ctx context.Context, info *model.ActorIn
 			break
 		}
 		if enrichCtx.Err() != nil {
-			return false
+			return nil, nil
 		}
 		keyword = strings.TrimSpace(keyword)
 		key := normalizeActorName(keyword)
@@ -97,8 +102,8 @@ func (e *Engine) enrichActorInfoContext(ctx context.Context, info *model.ActorIn
 		}
 		if searchErr != nil {
 			// 会话恢复失败、熔断、限流、冷却或预算耗尽时立即停止本轮可选补全，保留已有主数据。
-			if isJavDBSessionRecoveryTerminalError(searchErr) {
-				return false
+			if isJavDBSessionRecoveryTerminalError(searchErr) || !errors.Is(searchErr, mt.ErrInfoNotFound) {
+				return nil, searchErr
 			}
 			continue
 		}
@@ -106,9 +111,12 @@ func (e *Engine) enrichActorInfoContext(ctx context.Context, info *model.ActorIn
 		if candidate == nil {
 			continue
 		}
-		return mergeActorSearchResult(info, candidate)
+		if !corroboratedNames(info, candidate) {
+			return nil, nil
+		}
+		return candidate, nil
 	}
-	return false
+	return nil, nil
 }
 
 func isJavDBSessionRecoveryTerminalError(err error) bool {
@@ -140,7 +148,7 @@ func isJavDBSessionRecoveryTerminalError(err error) bool {
 
 func (e *Engine) shouldAttemptActorEnrichment(info *model.ActorInfo) bool {
 	key := strings.ToLower(strings.TrimSpace(info.Provider)) + ":" +
-		strings.ToLower(strings.TrimSpace(info.ID))
+		strings.TrimSpace(info.ID)
 	now := time.Now()
 	e.actorEnrichmentMu.Lock()
 	defer e.actorEnrichmentMu.Unlock()
@@ -156,7 +164,7 @@ func (e *Engine) shouldAttemptActorEnrichment(info *model.ActorInfo) bool {
 
 func (e *Engine) recordActorEnrichmentAttempt(info *model.ActorInfo) {
 	key := strings.ToLower(strings.TrimSpace(info.Provider)) + ":" +
-		strings.ToLower(strings.TrimSpace(info.ID))
+		strings.TrimSpace(info.ID)
 	e.actorEnrichmentMu.Lock()
 	defer e.actorEnrichmentMu.Unlock()
 	if e.actorEnrichmentAttempts == nil {

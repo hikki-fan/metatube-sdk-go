@@ -26,7 +26,8 @@ func (uri *infoUri) AsProviderID() providerid.ProviderID {
 }
 
 type infoQuery struct {
-	Lazy bool `form:"lazy"`
+	Lazy          bool   `form:"lazy"`
+	RefreshSource string `form:"refresh_source"`
 }
 
 func getInfo(app *engine.Engine, typ infoType) gin.HandlerFunc {
@@ -51,7 +52,11 @@ func getInfo(app *engine.Engine, typ infoType) gin.HandlerFunc {
 		ctx := c.Request.Context()
 		switch typ {
 		case actorInfoType:
-			info, err = app.GetActorInfoByProviderIDContext(ctx, uri.AsProviderID(), query.Lazy)
+			if query.RefreshSource != "" {
+				info, err = app.RefreshActorSupplement(ctx, uri.AsProviderID(), query.RefreshSource)
+			} else {
+				info, err = app.GetActorInfoByProviderIDContext(ctx, uri.AsProviderID(), query.Lazy)
+			}
 		case movieInfoType:
 			info, err = app.GetMovieInfoByProviderIDContext(ctx, uri.AsProviderID(), query.Lazy)
 		default:

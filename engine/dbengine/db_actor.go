@@ -22,7 +22,7 @@ func (e *engine) GetActorInfo(pid providerid.ProviderID) (*model.ActorInfo, erro
 	info := &model.ActorInfo{}
 	err := e.DB().
 		Where("provider COLLATE NOCASE = ?", pid.Provider).
-		Where(database.MetadataID(pid.Provider, pid.ID)).
+		Where("id = ?", pid.ID).
 		First(info).Error
 	return info, err
 }

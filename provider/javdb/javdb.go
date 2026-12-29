@@ -1063,6 +1063,10 @@ func (jdb *JavDB) getMovieInfoByURLWithFinalURLContext(ctx context.Context, rawU
 				}
 				if actor := extractActorName(aNode); actor != "" {
 					info.Actors = append(info.Actors, actor)
+					href := htmlquery.SelectAttr(aNode, "href")
+					if id := castActorID(href); id != "" {
+						info.ActorRefs = append(info.ActorRefs, model.ActorRef{Provider: ActorProviderName, ID: id, Name: actor})
+					}
 				}
 			}
 		}
@@ -1250,6 +1254,40 @@ func mergeWesternSearchResults(keyword string, primary, secondary []*model.Movie
 	return append(exact, other...)
 }
 
+// SearchCastCandidatesContext discovers works by name without relaxing exact-number searches.
+func (jdb *JavDB) SearchCastCandidatesContext(ctx context.Context, name string) ([]*model.MovieSearchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, provider.ErrInvalidKeyword
+	}
+	if jdb.shouldUseMirror(jdb.searchURL) {
+		mirror, err := jdb.getMirrorClient()
+		if err == nil {
+			if finder, ok := mirror.(interface {
+				SearchCastCandidates(string) ([]*model.MovieSearchResult, error)
+			}); ok {
+				hits, lookupErr := finder.SearchCastCandidates(name)
+				if (lookupErr == nil && len(hits) > 0) || jdb.isMirrorOnly(jdb.searchURL) {
+					return hits, lookupErr
+				}
+			}
+		}
+		if jdb.isMirrorOnly(jdb.searchURL) {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return jdb.searchMovieOriginContext(ctx, name)
+}
+
 func (jdb *JavDB) SearchMovie(keyword string) ([]*model.MovieSearchResult, error) {
 	return jdb.SearchMovieContext(context.Background(), keyword)
 }
@@ -1329,6 +1367,19 @@ func extractImageSrc(e *colly.XMLElement, xpath string) string {
 		if src := strings.TrimSpace(e.ChildAttr(xpath, attr)); src != "" {
 			return e.Request.AbsoluteURL(src)
 		}
+	}
+	return ""
+}
+
+var castActorPath = regexp.MustCompile(`^/actors/([A-Za-z0-9]+)/?$`)
+
+func castActorID(href string) string {
+	u, err := url.Parse(strings.TrimSpace(href))
+	if err != nil || u.User != nil || (u.Host != "" && !isJavDBOriginURL(href)) || (u.Host == "" && u.Scheme != "") {
+		return ""
+	}
+	if match := castActorPath.FindStringSubmatch(u.EscapedPath()); len(match) == 2 {
+		return match[1]
 	}
 	return ""
 }

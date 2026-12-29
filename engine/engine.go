@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 
 	"github.com/metatube-community/metatube-sdk-go/collection/maps"
@@ -67,6 +68,11 @@ type Engine struct {
 	actorHostProviders *maps.CaseInsensitiveMap[[]mt.ActorProvider]
 	movieHostProviders *maps.CaseInsensitiveMap[[]mt.MovieProvider]
 
+	supplementFlights    singleflight.Group
+	supplementSources    []ActorSupplementSource
+	disabledActorSources []string
+	actorImageFilter     ActorImageFilter
+	actorImagePipeline   ActorImagePipeline
 	// actorEnrichmentAttempts prevents a cached actor lookup from issuing a
 	// JavDB request on every request while still allowing forced refreshes to
 	// retry immediately.

@@ -79,7 +79,7 @@ func Open(cfg *Config) (*gorm.DB, error) {
 				SlowThreshold:             100 * time.Millisecond,
 				LogLevel:                  cfg.LogLevel,
 				IgnoreRecordNotFoundError: false,
-				ParameterizedQueries:      false,
+				ParameterizedQueries:      true,
 				Colorful:                  false,
 			}),
 		PrepareStmt:          cfg.PreparedStmt,

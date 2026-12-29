@@ -31,7 +31,7 @@ func TestJavDBCacheMissAndCoexistingIDs(test *testing.T) {
 	provider := &westernSearchTestProvider{name: "JavDB"}
 	first, second := cacheMovie("Q7xZa", "ABC-101"), cacheMovie("q7xZa", "ABC-102")
 	engine := newWesternTestEngine(test, provider, first)
-	fetched, err := engine.getMovieInfoWithCallback(provider, second.ID, true, func() (*model.MovieInfo, error) {
+	fetched, err := engine.getMovieInfoWithCallback(test.Context(), provider, second.ID, true, func() (*model.MovieInfo, error) {
 		return second, nil
 	})
 	require.NoError(test, err)
@@ -75,6 +75,25 @@ func TestJavDBCacheSearch(test *testing.T) {
 	results, err := engine.SearchMovie("Q7XZA", "javdb", true)
 	require.NoError(test, err)
 	require.Empty(test, results)
+}
+
+func TestJavDBRefreshCannotRebindOrLoseCachedMovie(t *testing.T) {
+	p := &westernSearchTestProvider{name: "JavDB"}
+	original := cacheMovie("Case1", "ABC-101")
+	e := newWesternTestEngine(t, p, original)
+	for _, bad := range []*model.MovieInfo{nil, cacheMovie("case1", "ABC-102")} {
+		info, err := e.getMovieInfoWithCallback(t.Context(), p, original.ID, false, func() (*model.MovieInfo, error) {
+			if bad == nil {
+				return nil, mt.ErrIncompleteMetadata
+			}
+			return bad, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, original.ID, info.ID)
+		require.Equal(t, original.Number, info.Number)
+	}
+	_, err := e.getMovieInfoFromDB(p, "case1")
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }
 
 type javDBCacheActor struct{ mt.ActorProvider }

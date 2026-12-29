@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,10 @@ type movieInfoByURLContext interface {
 
 type movieInfoByIDContext interface {
 	GetMovieInfoByIDContext(ctx context.Context, id string) (*model.MovieInfo, error)
+}
+
+type movieCastByIDContext interface {
+	GetMovieCastByIDContext(ctx context.Context, id string) (*model.MovieInfo, error)
 }
 
 func (e *Engine) searchMovieFromDB(keyword, rawID string, provider mt.MovieProvider) (results []*model.MovieSearchResult, err error) {
@@ -232,9 +237,12 @@ func (e *Engine) SearchMovieAllContext(ctx context.Context, keyword string, fall
 			}
 			priority := score *
 				e.MustGetMovieProviderByName(result.Provider).Priority()
+			if result.Provider == javdb.Name && strings.EqualFold(result.Number, keyword) {
+				priority = math.MaxFloat64
+			}
 			ps.Append(result, priority)
 		}
-		// sort by priority.
+		// Stable sorting preserves ties among exact JavDB hits.
 		results = ps.SortFunc(sort.Stable).Slice()
 	}()
 
@@ -264,7 +272,7 @@ func (e *Engine) getMovieInfoFromDB(provider mt.MovieProvider, id string) (*mode
 	return info, err
 }
 
-func (e *Engine) getMovieInfoWithCallback(provider mt.MovieProvider, id string, lazy bool, callback func() (*model.MovieInfo, error)) (info *model.MovieInfo, err error) {
+func (e *Engine) getMovieInfoWithCallback(ctx context.Context, provider mt.MovieProvider, id string, lazy bool, callback func() (*model.MovieInfo, error)) (info *model.MovieInfo, err error) {
 	defer func() {
 		// metadata validation check.
 		if err == nil && (info == nil || !info.IsValid()) {
@@ -274,18 +282,35 @@ func (e *Engine) getMovieInfoWithCallback(provider mt.MovieProvider, id string, 
 	// Query DB first (by id).
 	if lazy {
 		if info, err = e.getMovieInfoFromDB(provider, id); err == nil && info.IsValid() {
+			e.backfillCast(info, func() (*model.MovieInfo, error) {
+				return e.fetchCastByID(ctx, provider, id)
+			})
 			return // ignore DB query error.
 		}
 	}
-	// delayed info auto-save.
-	defer func() {
-		if err == nil && info.IsValid() {
-			e.db.Clauses(clause.OnConflict{
-				UpdateAll: true,
-			}).Create(info) // ignore error
+	info, err = callback()
+	if provider.Name() == "JavDB" {
+		if err == nil && (info == nil || !info.IsValid() || info.Provider != provider.Name() || info.ID != id) {
+			err = mt.ErrIncompleteMetadata
 		}
-	}()
-	return callback()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if saved, dbErr := e.getMovieInfoFromDB(provider, id); dbErr == nil && saved.IsValid() {
+				return saved, nil
+			}
+			return nil, err
+		}
+	}
+	if err == nil && info != nil && info.IsValid() {
+		if info.Provider == "JavDB" || info.Provider == "FANZA" {
+			now := time.Now()
+			info.CastCheckedAt = &now
+		}
+		e.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(info)
+	}
+	return info, err
 }
 
 func (e *Engine) javdbMovieURL(jdb *javdb.JavDB, id string) string {
@@ -321,15 +346,31 @@ func (e *Engine) getMovieInfoByProviderIDContext(ctx context.Context, provider m
 	if id = provider.NormalizeMovieID(id); id == "" {
 		return nil, mt.ErrInvalidID
 	}
-	return e.getMovieInfoWithCallback(provider, id, lazy, func() (*model.MovieInfo, error) {
-		if ctxProvider, ok := provider.(movieInfoByIDContext); ok {
-			return ctxProvider.GetMovieInfoByIDContext(ctx, id)
-		}
-		if jdb, ok := provider.(*javdb.JavDB); ok {
-			return jdb.GetMovieInfoByURLContext(ctx, e.javdbMovieURL(jdb, id))
-		}
-		return provider.GetMovieInfoByID(id)
+	return e.getMovieInfoWithCallback(ctx, provider, id, lazy, func() (*model.MovieInfo, error) {
+		return e.fetchMovieByID(ctx, provider, id)
 	})
+}
+
+func (e *Engine) fetchCastByID(ctx context.Context, provider mt.MovieProvider, id string) (*model.MovieInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if p, ok := provider.(movieCastByIDContext); ok {
+		return p.GetMovieCastByIDContext(ctx, id)
+	}
+	return e.fetchMovieByID(ctx, provider, id)
+}
+
+func (e *Engine) fetchMovieByID(ctx context.Context, provider mt.MovieProvider, id string) (*model.MovieInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ctxProvider, ok := provider.(movieInfoByIDContext); ok {
+		return ctxProvider.GetMovieInfoByIDContext(ctx, id)
+	}
+	if jdb, ok := provider.(*javdb.JavDB); ok {
+		return jdb.GetMovieInfoByURLContext(ctx, e.javdbMovieURL(jdb, id))
+	}
+	return provider.GetMovieInfoByID(id)
 }
 
 func (e *Engine) GetMovieInfoByProviderID(pid providerid.ProviderID, lazy bool) (*model.MovieInfo, error) {
@@ -362,7 +403,7 @@ func (e *Engine) getMovieInfoByProviderURLContext(ctx context.Context, provider 
 	case id == "":
 		return nil, mt.ErrInvalidURL
 	}
-	return e.getMovieInfoWithCallback(provider, id, lazy, func() (*model.MovieInfo, error) {
+	return e.getMovieInfoWithCallback(ctx, provider, id, lazy, func() (*model.MovieInfo, error) {
 		if ctxProvider, ok := provider.(movieInfoByURLContext); ok {
 			return ctxProvider.GetMovieInfoByURLContext(ctx, rawURL)
 		}

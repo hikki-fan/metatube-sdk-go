@@ -342,6 +342,9 @@ func TestJavDB_GetMovieInfoByURL_ActorGender_FemaleRetained(t *testing.T) {
 	require.NotNil(t, info)
 
 	assert.Equal(t, []string{"三上悠亜"}, []string(info.Actors))
+	require.Len(t, info.ActorRefs, 1)
+	assert.Equal(t, "v0w", info.ActorRefs[0].ID)
+	assert.Equal(t, ActorProviderName, info.ActorRefs[0].Provider)
 }
 
 func TestJavDB_GetMovieInfoByURL_ActorGender_FemaleClassOnActorLink(t *testing.T) {
@@ -974,5 +977,14 @@ func TestJavDB_CookieCacheSynchronization_ConcurrencySafe(t *testing.T) {
 		require.NoError(t, errs[i], "concurrent request %d failed", i)
 		require.NotNil(t, infos[i], "concurrent request %d returned nil info", i)
 		assert.Equal(t, "BYD-115", infos[i].Number)
+	}
+}
+
+func TestCastActorLink(t *testing.T) {
+	for _, href := range []string{"/actors/XqP/?lang=ja", "https://javdb.com/actors/XqP"} {
+		assert.Equal(t, "XqP", castActorID(href))
+	}
+	for _, href := range []string{"/actors/", "/actors/x/more", "/people/x", "https://outside.invalid/actors/x", "/actors/a%2Fb"} {
+		assert.Empty(t, castActorID(href))
 	}
 }

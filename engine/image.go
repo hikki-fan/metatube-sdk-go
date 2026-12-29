@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"net/url"
@@ -26,17 +27,67 @@ const (
 )
 
 func (e *Engine) GetActorPrimaryImage(pid providerid.ProviderID) (image.Image, error) {
-	info, err := e.GetActorInfoByProviderID(pid, true)
+	return e.GetActorPrimaryImageContext(context.Background(), pid, R.PrimaryImageRatio, defaultActorPrimaryImagePosition, false)
+}
+
+func (e *Engine) GetActorPrimaryImageContext(ctx context.Context, pid providerid.ProviderID, ratio, pos float64, auto bool) (image.Image, error) {
+	info, err := e.GetActorInfoByProviderIDContext(ctx, pid, true)
 	if err != nil {
 		return nil, err
 	}
-	if len(info.Images) == 0 {
-		return nil, mt.ErrImageNotFound
+	for _, candidate := range info.ImageSources {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		img, err := e.actorPortrait(ctx, info.Provider, candidate, ratio, pos, auto)
+		if err == nil && img != nil {
+			return img, nil
+		}
 	}
-	return e.GetImageByURL(
-		e.MustGetActorProviderByName(pid.Provider), info.Images[0],
-		R.PrimaryImageRatio, defaultActorPrimaryImagePosition, false,
-	)
+	return nil, mt.ErrImageNotFound
+}
+
+// GetActorImageByURL preserves a manual choice while using the same anonymous client as the primary image.
+func (e *Engine) GetActorImageByURL(ctx context.Context, pid providerid.ProviderID, raw string, ratio, pos float64, auto bool) (image.Image, error) {
+	p, err := e.GetActorProviderByName(pid.Provider)
+	if err != nil {
+		return nil, err
+	}
+	return e.actorPortrait(ctx, p.Name(), model.ActorImage{Source: p.Name(), URL: raw}, ratio, pos, auto)
+}
+
+func (e *Engine) actorPortrait(ctx context.Context, primary string, candidate model.ActorImage, ratio, pos float64, auto bool) (image.Image, error) {
+	if ratio < 0 {
+		ratio = R.PrimaryImageRatio
+	}
+	if pos < 0 {
+		pos = defaultActorPrimaryImagePosition
+	}
+	if e.actorImagePipeline != nil && usesPublicPortraits(primary) {
+		img, err := e.actorImagePipeline.Image(ctx, candidate.URL)
+		if err != nil || img == nil {
+			return nil, mt.ErrImageNotFound
+		}
+		return cropImage(img, ratio, pos, auto, false), nil
+	}
+	var source mt.Provider
+	if p, ok := e.actorProviders.Get(candidate.Source); ok {
+		source = p
+	} else if e.movieProviders != nil {
+		source, _ = e.movieProviders.Get(candidate.Source)
+	}
+	if source == nil {
+		for _, extra := range e.supplementSources {
+			if extra.Name() == candidate.Source {
+				source, _ = extra.(mt.Provider)
+				break
+			}
+		}
+	}
+	if source == nil {
+		return nil, mt.ErrProviderNotFound
+	}
+	return e.GetImageByURL(source, candidate.URL, ratio, pos, auto)
 }
 
 func (e *Engine) GetMoviePrimaryImage(pid providerid.ProviderID, ratio, pos float64) (image.Image, error) {
@@ -170,15 +221,16 @@ func (e *Engine) GetImageByURL(provider mt.Provider, url string, ratio, pos floa
 	if img, err = e.getImageByURL(provider, url); err != nil {
 		return
 	}
-	if auto {
-		// only turn on advanced for movie providers.
-		advancedMode := e.IsMovieProvider(provider.Name())
-		axisR, found := detector.FindPrimaryFaceAxisRatio(img, ratio, advancedMode)
-		if found {
-			pos = axisR // override the default position with detected position.
+	return cropImage(img, ratio, pos, auto, auto && e.movieProviders != nil && e.IsMovieProvider(provider.Name())), nil
+}
+
+func cropImage(img image.Image, ratio, pos float64, auto, advanced bool) image.Image {
+	if auto && ratio > 0 {
+		if axis, found := detector.FindPrimaryFaceAxisRatio(img, ratio, advanced); found {
+			pos = axis
 		}
 	}
-	return imageutil.CropImagePosition(img, ratio, pos), nil
+	return imageutil.CropImagePosition(img, ratio, pos)
 }
 
 func (e *Engine) getImageByURL(provider mt.Provider, url string) (img image.Image, err error) {

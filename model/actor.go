@@ -25,6 +25,7 @@ func (a *ActorSearchResult) IsValid() bool {
 }
 
 type ActorInfo struct {
+	ImageSources []ActorImage   `json:"image_sources,omitempty" gorm:"-"`
 	ID           string         `json:"id" gorm:"primaryKey"`
 	Name         string         `json:"name"`
 	Provider     string         `json:"provider" gorm:"primaryKey"`
@@ -41,6 +42,7 @@ type ActorInfo struct {
 	Images       pq.StringArray `json:"images" gorm:"type:text[]"`
 	Birthday     datatypes.Date `json:"birthday"`
 	DebutDate    datatypes.Date `json:"debut_date"`
+	DebutMonth   string         `json:"debut_month,omitempty" gorm:"-"`
 	TimeTracker  `json:"-"`
 }
 

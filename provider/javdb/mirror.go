@@ -451,7 +451,7 @@ func (c *mirrorClient) SearchMovie(keyword string) ([]*model.MovieSearchResult, 
 	return value.results, nil
 }
 
-func (c *mirrorClient) searchMovieQuery(searchQuery, target string, family int) ([]*model.MovieSearchResult, error) {
+func (c *mirrorClient) searchCandidates(searchQuery string) ([]mirrorSearchMovie, error) {
 	query := make(url.Values)
 	query.Set("q", searchQuery)
 	query.Set("page", "1")
@@ -467,6 +467,37 @@ func (c *mirrorClient) searchMovieQuery(searchQuery, target string, family int) 
 	var movies []mirrorSearchMovie
 	if err := json.Unmarshal(data.Movies, &movies); err != nil {
 		return nil, &mirrorClientError{kind: ErrMirrorInvalidResponse, detail: "invalid movies list"}
+	}
+	return movies, nil
+}
+
+// SearchCastCandidates returns leads only. Detail pages establish the cast identity.
+func (c *mirrorClient) SearchCastCandidates(name string) ([]*model.MovieSearchResult, error) {
+	movies, err := c.searchCandidates(name)
+	if err != nil {
+		return nil, err
+	}
+	var results []*model.MovieSearchResult
+	for _, movie := range movies {
+		id := strings.TrimSpace(movie.ID)
+		if !mirrorIDPattern.MatchString(id) || strings.Contains(id, "..") || strings.TrimSpace(movie.Number) == "" {
+			continue
+		}
+		if len(movie.Type) > 0 && string(movie.Type) != "null" {
+			kind, ok := parseMirrorType(movie.Type)
+			if !ok || kind != 0 {
+				continue
+			}
+		}
+		results = append(results, &model.MovieSearchResult{ID: id, Provider: Name, Number: strings.TrimSpace(movie.Number)})
+	}
+	return results, nil
+}
+
+func (c *mirrorClient) searchMovieQuery(searchQuery, target string, family int) ([]*model.MovieSearchResult, error) {
+	movies, err := c.searchCandidates(searchQuery)
+	if err != nil {
+		return nil, err
 	}
 	candidates := make([]mirrorSearchMovie, 0, len(movies))
 	seenIDs := make(map[string]struct{}, len(movies))
@@ -618,6 +649,7 @@ func cloneMirrorEntry(entry mirrorCacheEntry) mirrorCacheEntry {
 	if entry.info != nil {
 		info := *entry.info
 		info.Actors = append(pq.StringArray(nil), entry.info.Actors...)
+		info.ActorRefs = append([]model.ActorRef(nil), entry.info.ActorRefs...)
 		info.PreviewImages = append(pq.StringArray(nil), entry.info.PreviewImages...)
 		info.Genres = append(pq.StringArray(nil), entry.info.Genres...)
 		cloned.info = &info
@@ -694,6 +726,9 @@ func mirrorMovieInfo(movie mirrorMovie, requestedID string) (*model.MovieInfo, e
 			continue
 		}
 		info.Actors = append(info.Actors, strings.TrimSpace(actor.Name))
+		if id := strings.TrimSpace(actor.ID); id != "" {
+			info.ActorRefs = append(info.ActorRefs, model.ActorRef{Provider: ActorProviderName, ID: id, Name: strings.TrimSpace(actor.Name)})
+		}
 	}
 	for _, tag := range movie.Tags {
 		if name := strings.TrimSpace(tag.Name); name != "" {

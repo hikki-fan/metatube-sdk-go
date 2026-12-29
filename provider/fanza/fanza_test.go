@@ -1,11 +1,17 @@
 package fanza
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/metatube-community/metatube-sdk-go/model"
+	"github.com/metatube-community/metatube-sdk-go/provider/fanza/internal/graphql"
 	"github.com/metatube-community/metatube-sdk-go/provider/internal/testkit"
 )
 
@@ -225,5 +231,46 @@ func TestPreviewSrc(t *testing.T) {
 		},
 	} {
 		assert.Equal(t, unit.want, PreviewSrc(unit.src))
+	}
+}
+
+func TestCastFANZA(t *testing.T) {
+	var data graphql.PPVContent
+	if err := json.Unmarshal([]byte(`{"actresses":[{"id":"aB12","name":"A","imageUrl":"https://img.test/full.jpg"},{"name":"B"}],"actors":[{"name":"male","id":"m"}]}`), &data); err != nil {
+		t.Fatal(err)
+	}
+	var movie model.MovieInfo
+	applyActresses(&movie, &data)
+	assert.Equal(t, []string{"A", "B"}, []string(movie.Actors))
+	assert.Equal(t, []model.ActorRef{{Provider: Name, ID: "aB12", Name: "A", ImageURL: "https://img.test/full.jpg"}}, movie.ActorRefs)
+}
+
+type castTransport func(*http.Request) (*http.Response, error)
+
+func (f castTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCastQueryExcludesArtworkRequests(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		fz := New()
+		calls := 0
+		fz.httpClient.Transport = castTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			require.Equal(t, http.MethodPost, r.Method)
+			require.Equal(t, "api.video.dmm.co.jp", r.URL.Host)
+			if disconnect && calls == 1 {
+				return nil, io.EOF
+			}
+			const payload = `{"data":{"ppvContent":{"id":"1stars00778","makerContentId":"STARS-778","title":"sample","actresses":[{"name":"A","id":"17","imageUrl":"https://example.com/actor"}],"packageImage":{"largeUrl":"https://example.com/front","mediumUrl":"https://example.com/back"},"sampleImages":[{"largeImageUrl":"https://example.com/sample"}]}}}`
+			return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(strings.NewReader(payload))}, nil
+		})
+		got, err := fz.GetMovieCastByIDContext(t.Context(), "1stars00778")
+		require.NoError(t, err)
+		require.Len(t, got.ActorRefs, 1)
+		require.Equal(t, "17", got.ActorRefs[0].ID)
+		if disconnect {
+			require.Equal(t, 2, calls)
+		} else {
+			require.Equal(t, 1, calls)
+		}
 	}
 }

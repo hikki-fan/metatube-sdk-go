@@ -58,6 +58,7 @@ func (e *engine) AutoMigrate() error {
 	if err := e.db.AutoMigrate(
 		&model.MovieInfo{},
 		&model.ActorInfo{},
+		&model.ActorSupplement{},
 		&model.MovieReviewInfo{},
 	); err != nil {
 		return err

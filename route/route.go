@@ -90,7 +90,7 @@ func New(app *engine.Engine, v auth.Validator) *gin.Engine {
 }
 
 func logger() gin.HandlerFunc {
-	return gin.LoggerWithConfig(gin.LoggerConfig{})
+	return gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true})
 }
 
 func recovery() gin.HandlerFunc {

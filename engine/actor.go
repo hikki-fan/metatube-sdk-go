@@ -7,14 +7,12 @@ import (
 	"sort"
 	"sync"
 
-	"golang.org/x/text/language"
 	"gorm.io/gorm/clause"
 
 	"github.com/metatube-community/metatube-sdk-go/collection/sets"
 	"github.com/metatube-community/metatube-sdk-go/collection/slices"
 	"github.com/metatube-community/metatube-sdk-go/common/comparer"
 	"github.com/metatube-community/metatube-sdk-go/common/parser"
-	"github.com/metatube-community/metatube-sdk-go/database"
 	"github.com/metatube-community/metatube-sdk-go/engine/providerid"
 	"github.com/metatube-community/metatube-sdk-go/model"
 	mt "github.com/metatube-community/metatube-sdk-go/provider"
@@ -205,7 +203,7 @@ func (e *Engine) getActorInfoFromDB(provider mt.ActorProvider, id string) (*mode
 	info := &model.ActorInfo{}
 	err := e.db. // Exact match here.
 			Where("provider = ?", provider.Name()).
-			Where(database.MetadataID(provider.Name(), id)).
+			Where("id = ?", id).
 			First(info).Error
 	return info, err
 }
@@ -225,46 +223,32 @@ func (e *Engine) getActorInfoWithCallbackContext(ctx context.Context, provider m
 		}
 	}()
 	if provider.Name() == gfriends.Name {
-		return provider.GetActorInfoByID(id)
-	}
-	defer func() {
-		// gfriends actor image injection for JAV actor providers.
-		if err == nil && info != nil && provider.Language() == language.Japanese {
-			if gInfo, gErr := e.MustGetActorProviderByName(gfriends.Name).GetActorInfoByID(info.Name); gErr == nil && len(gInfo.Images) > 0 {
-				info.Images = append(gInfo.Images, info.Images...)
-			}
+		info, err = provider.GetActorInfoByID(id)
+		if err == nil && info != nil {
+			return e.actorResponse(ctx, info, ""), nil
 		}
-	}()
-	// Query DB first (by id).
+		return
+	}
 	if lazy {
-		if info, err = e.getActorInfoFromDB(provider, id); err == nil && info.IsValid() {
-			if e.enrichActorInfoContext(ctx, info, false) {
-				// Keep the primary provider identity and persist only the merged
-				// actor fields. Gfriends image injection remains response-only.
-				e.db.Clauses(clause.OnConflict{
-					UpdateAll: true,
-				}).Create(info) // ignore error
-			}
-			return
+		if native, dbErr := e.getActorInfoFromDB(provider, id); dbErr == nil && native.IsValid() {
+			return e.actorResponse(ctx, native, ""), nil
 		}
 	}
-	// Delayed info auto-save.
-	defer func() {
-		if err == nil && info.IsValid() {
-			// Make sure we save the original info here.
-			e.db.Clauses(clause.OnConflict{
-				UpdateAll: true,
-			}).Create(info) // ignore error
-		}
-	}()
 	info, err = callback()
-	if err == nil {
-		// A forced/fresh fetch always retries the supplement provider. This is
-		// what makes a metadata refresh pick up newly available JavDB aliases
-		// or images.
-		e.enrichActorInfoContext(ctx, info, true)
+	if err != nil || info == nil || !info.IsValid() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if native, dbErr := e.getActorInfoFromDB(provider, id); dbErr == nil && native.IsValid() {
+			return e.actorResponse(ctx, native, ""), nil
+		}
+		return
 	}
-	return
+	if info.Provider != provider.Name() || provider.Name() == javDBActorProviderName && info.ID != id {
+		return nil, mt.ErrIncompleteMetadata
+	}
+	e.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(info)
+	return e.actorResponse(ctx, info, "*"), nil
 }
 
 func (e *Engine) getActorInfoByProviderID(provider mt.ActorProvider, id string, lazy bool) (*model.ActorInfo, error) {

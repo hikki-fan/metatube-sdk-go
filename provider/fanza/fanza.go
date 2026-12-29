@@ -2,9 +2,11 @@ package fanza
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -161,12 +163,26 @@ func (fz *FANZA) GetMovieInfoByURL(rawURL string) (*model.MovieInfo, error) {
 }
 
 func (fz *FANZA) getDigitalMovieInfoByURL(rawURL string) (*model.MovieInfo, error) {
+	return fz.digitalMetadata(context.Background(), rawURL, false)
+}
+
+// GetMovieCastByIDContext reads the credited performers without requesting cover or preview files.
+func (fz *FANZA) GetMovieCastByIDContext(ctx context.Context, id string) (*model.MovieInfo, error) {
+	page := fmt.Sprintf(movieDigitalAVURL, url.QueryEscape(id))
+	info, err := fz.digitalMetadata(ctx, page, true)
+	if errors.Is(err, io.EOF) && ctx.Err() == nil {
+		return fz.digitalMetadata(ctx, page, true)
+	}
+	return info, err
+}
+
+func (fz *FANZA) digitalMetadata(ctx context.Context, rawURL string, castOnly bool) (*model.MovieInfo, error) {
 	id, err := fz.ParseMovieIDFromURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
 
-	data, err := fz.videoAPI.GetContentPageData(id, graphql.BuildContentPageDataQueryOptions(rawURL))
+	data, err := fz.videoAPI.GetContentPageDataContext(ctx, id, graphql.BuildContentPageDataQueryOptions(rawURL))
 	if err != nil {
 		return nil, err
 	}
@@ -196,15 +212,7 @@ func (fz *FANZA) getDigitalMovieInfoByURL(rawURL string) (*model.MovieInfo, erro
 		info.Director = director.Name
 	}
 
-	// Actors
-	for _, actor := range data.PPVContent.Actresses {
-		info.Actors = append(info.Actors, actor.Name)
-	}
-
-	// Actors (amateur fallback)
-	if len(info.Actors) == 0 && data.PPVContent.AmateurActress.Name != "" {
-		info.Actors = append(info.Actors, data.PPVContent.AmateurActress.Name)
-	}
+	applyActresses(info, &data.PPVContent)
 
 	// Genres
 	for _, genre := range data.PPVContent.Genres {
@@ -229,6 +237,9 @@ func (fz *FANZA) getDigitalMovieInfoByURL(rawURL string) (*model.MovieInfo, erro
 	// Cover Image (fallback)
 	if info.CoverURL == "" {
 		info.CoverURL = data.PPVContent.PackageImage.MediumURL
+	}
+	if castOnly {
+		return info, nil
 	}
 
 	// Big Thumb URL
@@ -1063,6 +1074,21 @@ func PreviewSrc(s string) string {
 		return strings.Replace(s, m[1], "jp"+m[1], 1)
 	}
 	return strings.Replace(s, "-", "jp-", 1)
+}
+
+func applyActresses(info *model.MovieInfo, data *graphql.PPVContent) {
+	// Actors
+	for _, actor := range data.Actresses {
+		info.Actors = append(info.Actors, actor.Name)
+		if strings.TrimSpace(actor.ID) != "" && strings.TrimSpace(actor.Name) != "" {
+			info.ActorRefs = append(info.ActorRefs, model.ActorRef{Provider: Name, ID: actor.ID, Name: actor.Name, ImageURL: actor.ImageURL})
+		}
+	}
+
+	// Actors (amateur fallback)
+	if len(info.Actors) == 0 && data.AmateurActress.Name != "" {
+		info.Actors = append(info.Actors, data.AmateurActress.Name)
+	}
 }
 
 func init() {

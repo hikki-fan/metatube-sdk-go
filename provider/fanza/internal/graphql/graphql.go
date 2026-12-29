@@ -42,6 +42,10 @@ func NewClient(opts ...ClientOption) *Client {
 }
 
 func (c *Client) GetContentPageData(id string, opts ContentPageDataQueryOptions) (*ContentPageDataResponse, error) {
+	return c.GetContentPageDataContext(context.Background(), id, opts)
+}
+
+func (c *Client) GetContentPageDataContext(ctx context.Context, id string, opts ContentPageDataQueryOptions) (*ContentPageDataResponse, error) {
 	req := graphql.NewRequest(contentPageDataQuery)
 	req.Var("id", id)
 	req.Var("isLoggedIn", opts.IsLoggedIn)
@@ -58,7 +62,7 @@ func (c *Client) GetContentPageData(id string, opts ContentPageDataQueryOptions)
 	req.Header.Set("User-Agent", "") // skip
 
 	var resp ContentPageDataResponse
-	if err := c.gc.Run(context.Background(), req, &resp); err != nil {
+	if err := c.gc.Run(ctx, req, &resp); err != nil {
 		return nil, err
 	}
 

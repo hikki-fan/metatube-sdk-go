@@ -6,13 +6,13 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"sync"
 	"time"
 
 	"golang.org/x/text/language"
 
 	"github.com/metatube-community/metatube-sdk-go/collection/maps"
 	"github.com/metatube-community/metatube-sdk-go/common/fetch"
-	"github.com/metatube-community/metatube-sdk-go/common/singledo"
 	"github.com/metatube-community/metatube-sdk-go/model"
 	"github.com/metatube-community/metatube-sdk-go/provider"
 	"github.com/metatube-community/metatube-sdk-go/provider/internal/scraper"
@@ -100,38 +100,47 @@ func (gf *Gfriends) SearchActor(keyword string) (results []*model.ActorSearchRes
 
 var (
 	_fileTree = newFileTree(2 * time.Hour)
-	_fetcher  = fetch.Default(nil)
+	_fetcher  = fetch.Default(&fetch.Config{Timeout: 5 * time.Second})
 )
 
+type directory = maps.OrderedMap[string, *maps.OrderedMap[string, string]]
+
 type fileTree struct {
-	single *singledo.Single
-
-	// `Content`
-	Content *maps.OrderedMap[string, *maps.OrderedMap[string, string]] `json:"Content"`
-
-	// `Information`
-	//Information struct {
-	//	TotalNum  int     `json:"TotalNum"`
-	//	TotalSize int     `json:"TotalSize"`
-	//	Timestamp float64 `json:"Timestamp"`
-	//} `json:"Information"`
+	mu      sync.Mutex
+	ttl     time.Duration
+	next    time.Time
+	current *directory
+	lastErr error
 }
 
 func newFileTree(wait time.Duration) *fileTree {
-	return &fileTree{
-		single:  singledo.NewSingle(wait),
-		Content: maps.NewOrderedMap[string, *maps.OrderedMap[string, string]](),
+	return &fileTree{ttl: wait}
+}
+
+// Readers keep an immutable snapshot. A failed refresh cannot partially overwrite it.
+func (ft *fileTree) snapshot() (*directory, error) {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	if time.Now().Before(ft.next) {
+		return ft.current, ft.lastErr
 	}
+	content, err := loadDirectory()
+	ft.lastErr = err
+	if err != nil {
+		ft.next = time.Now().Add(time.Minute)
+	} else {
+		ft.current = content
+		ft.next = time.Now().Add(ft.ttl)
+	}
+	return ft.current, err
 }
 
 func (ft *fileTree) query(s string) (images []string, err error) {
-	// update
-	ft.single.Do(func() (any, error) {
-		err = ft.update()
-		return nil, nil
-	})
-	// query
-	for co, am := range ft.Content.Iterator() {
+	content, err := ft.snapshot()
+	if content == nil {
+		return nil, err
+	}
+	for co, am := range content.Iterator() {
 		for n, p := range am.Iterator() {
 			if n[:len(n)-len(path.Ext(n))] == s /* exact match */ {
 				if u, e := url.Parse(fmt.Sprintf(contentURL, co, p)); e == nil {
@@ -144,13 +153,27 @@ func (ft *fileTree) query(s string) (images []string, err error) {
 	return
 }
 
-func (ft *fileTree) update() error {
+func loadDirectory() (*directory, error) {
 	resp, err := _fetcher.Fetch(jsonURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	return json.NewDecoder(resp.Body).Decode(ft)
+	var index struct {
+		Content *directory `json:"Content"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&index); err != nil {
+		return nil, err
+	}
+	if index.Content == nil || index.Content.Len() == 0 {
+		return nil, provider.ErrIncompleteMetadata
+	}
+	for _, photos := range index.Content.Iterator() {
+		if photos == nil {
+			return nil, provider.ErrIncompleteMetadata
+		}
+	}
+	return index.Content, nil
 }
 
 func init() {

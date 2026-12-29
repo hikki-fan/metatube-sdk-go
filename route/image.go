@@ -89,8 +89,8 @@ func getImage(app *engine.Engine, typ imageType) gin.HandlerFunc {
 				if typ != primaryImageType || query.Ratio < 0 {
 					query.Ratio = ratio
 				}
-				img, err = app.GetImageByURL(
-					app.MustGetActorProviderByName(uri.Provider), query.URL,
+				img, err = app.GetActorImageByURL(
+					c.Request.Context(), uri.AsProviderID(), query.URL,
 					query.Ratio, query.Position, query.Auto,
 				)
 			} else {
@@ -106,7 +106,7 @@ func getImage(app *engine.Engine, typ imageType) gin.HandlerFunc {
 		} else if isActorProvider /* actor */ {
 			switch typ {
 			case primaryImageType:
-				img, err = app.GetActorPrimaryImage(uri.AsProviderID())
+				img, err = app.GetActorPrimaryImageContext(c.Request.Context(), uri.AsProviderID(), query.Ratio, query.Position, query.Auto)
 			case thumbImageType, backdropImageType:
 				abortWithStatusMessage(c, http.StatusBadRequest, "unsupported image type")
 				return
